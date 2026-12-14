@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { createAuthMiddleware } from '../server/middleware/auth.js'
@@ -111,5 +111,64 @@ describe('Signup & role provisioning security', () => {
 
     const unauthRes = await request(app).get('/crm-clients')
     expect(unauthRes.status).toBe(401)
+  })
+
+  it('logs safe Supabase getUser diagnostics without exposing tokens, keys, headers, or secrets', async () => {
+    const { db } = createUsersTestDb()
+    const secretAccessToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.secretSignaturePart'
+    const leakedKey = 'sb_secret_superSecretValue123456789'
+
+    const { requireAuth } = createAuthMiddleware({
+      getDb: () => db,
+      getAdminClient: () => ({
+        auth: {
+          getUser: async () => ({
+            data: { user: null },
+            error: {
+              status: 403,
+              code: 'bad_jwt',
+              name: 'AuthApiError',
+              message: `Rejected Bearer ${secretAccessToken} using ${leakedKey}`,
+              __internalHeader: `Authorization: Bearer ${secretAccessToken}`,
+            },
+          }),
+        },
+      }),
+    })
+
+    const app = express()
+    app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: req.user }))
+    app.use((err, req, res, _next) => res.status(err.status || 500).json({ error: err.message }))
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await request(app)
+        .get('/api/auth/me')
+        .set('Authorization', `Bearer ${secretAccessToken}`)
+
+      expect(res.status).toBe(401)
+      expect(res.body).toEqual({ error: 'Invalid or expired authentication session.' })
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+
+      const [prefix, payload] = errorSpy.mock.calls[0]
+      expect(prefix).toBe('[auth.requireAuth] Supabase getUser validation failed:')
+      expect(payload).toMatchObject({
+        status: 403,
+        code: 'bad_jwt',
+        name: 'AuthApiError',
+        hasUser: false,
+        tokenSegmentCount: 3,
+      })
+
+      const serialized = JSON.stringify(errorSpy.mock.calls[0])
+      expect(serialized).not.toContain(secretAccessToken)
+      expect(serialized).not.toContain('secretSignaturePart')
+      expect(serialized).not.toContain(leakedKey)
+      expect(serialized).not.toContain('superSecretValue')
+      expect(serialized).not.toContain('__internalHeader')
+      expect(serialized).toContain('[REDACTED]')
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 })

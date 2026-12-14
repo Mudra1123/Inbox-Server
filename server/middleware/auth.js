@@ -1,6 +1,45 @@
-import { isSupabaseConfigured } from '../config/env.js'
+import { env, isSupabaseConfigured } from '../config/env.js'
 import { getSupabaseAdmin } from '../config/supabase.js'
 import { HttpError } from '../utils/errors.js'
+
+function safeSupabaseHost(rawUrl) {
+  try {
+    return rawUrl ? new URL(String(rawUrl).trim()).host : null
+  } catch {
+    return null
+  }
+}
+
+function classifyKeyFormat(key) {
+  const val = String(key || '').trim()
+  if (!val) return 'empty'
+  if (val.startsWith('sb_secret_')) return 'sb_secret'
+  if (val.startsWith('sb_publishable_')) return 'sb_publishable'
+  if (val.startsWith('eyJ')) return 'jwt'
+  return 'other'
+}
+
+function sanitizeAuthDiagnosticMessage(rawMessage) {
+  if (!rawMessage) return null
+  return String(rawMessage)
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/gi, '[REDACTED_KEY]')
+    .slice(0, 300)
+}
+
+function buildSafeAuthDiagnostics({ error, data, token }) {
+  return {
+    status: error?.status ?? null,
+    code: error?.code ?? null,
+    name: error?.name ?? null,
+    message: sanitizeAuthDiagnosticMessage(error?.message),
+    hasUser: Boolean(data?.user),
+    tokenSegmentCount: token ? token.split('.').length : 0,
+    supabaseHost: safeSupabaseHost(env.supabaseUrl),
+    serviceKeyType: classifyKeyFormat(env.supabaseServiceRoleKey),
+  }
+}
 
 function computeInitials(name, email) {
   const source = (name || email || 'U').trim()
@@ -11,7 +50,7 @@ function computeInitials(name, email) {
   return source.slice(0, 2).toUpperCase()
 }
 
-export function createAuthMiddleware({ getDb, getAuthDb, verifyToken } = {}) {
+export function createAuthMiddleware({ getDb, getAuthDb, verifyToken, getAdminClient } = {}) {
   const requireAuth = async (req, res, next) => {
     try {
       const authHeader = req.headers.authorization || ''
@@ -25,12 +64,16 @@ export function createAuthMiddleware({ getDb, getAuthDb, verifyToken } = {}) {
       if (verifyToken) {
         authUser = await verifyToken(token)
       } else {
-        if (!isSupabaseConfigured()) {
+        if (!getAdminClient && !isSupabaseConfigured()) {
           return next(new HttpError(503, 'Supabase is not configured on the server.'))
         }
-        const admin = getSupabaseAdmin()
+        const admin = getAdminClient ? getAdminClient() : getSupabaseAdmin()
         const { data, error } = await admin.auth.getUser(token)
         if (error || !data?.user) {
+          console.error(
+            '[auth.requireAuth] Supabase getUser validation failed:',
+            buildSafeAuthDiagnostics({ error, data, token })
+          )
           return next(new HttpError(401, 'Invalid or expired authentication session.'))
         }
         authUser = data.user
