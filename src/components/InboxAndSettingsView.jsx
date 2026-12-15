@@ -74,7 +74,7 @@ export function InboxPage({ clients = [], projects = [], currentUser, gmailStatu
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">READ-ONLY EMAIL MANAGEMENT · PHASE 3 READY</div>
+          <div className="eyebrow">READ-ONLY COMPANY EMAIL</div>
           <h1>Email inbox</h1>
           <p>Read-only synchronized company emails, client matching, and project linking. Sending and deletion are disabled.</p>
         </div>
@@ -166,7 +166,7 @@ export function InboxPage({ clients = [], projects = [], currentUser, gmailStatu
           <p>Supports Inbox/Sent views, CC/BCC metadata, client matching, project linking, and unmatched email resolution without send/delete risk.</p>
           <div className="info-meta">
             <span><i /> Status: {connStatus}</span>
-            <span>Scope: gmail.readonly</span>
+            <span>Access: Read-only</span>
           </div>
         </div>
       </div>
@@ -370,9 +370,9 @@ export function ConversationsPage({ projects = [], currentUser, query, notify })
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">EMAIL THREADS · PHASE 3 READY</div>
+          <div className="eyebrow">EMAIL THREADS</div>
           <h1>Conversations</h1>
-          <p>Client email discussions grouped by Gmail thread ID with project links.</p>
+          <p>Client email discussions grouped by thread with project links.</p>
         </div>
         <div className="heading-actions">
           <select className="filter-select" value={matchedFilter} onChange={(e) => setMatchedFilter(e.target.value)} aria-label="Filter threads by match status">
@@ -435,8 +435,8 @@ export function ConversationsPage({ projects = [], currentUser, query, notify })
         <aside className="panel conversation-aside">
           <div className="aside-icon"><ShieldCheck size={19} /></div>
           <h3>Deduplicated client<br />email matching.</h3>
-          <p>PostgreSQL enforces unique email addresses on clients and unique Gmail thread/message IDs so incoming threads attach cleanly without duplicating clients.</p>
-          <div className="thread-footnote">Read-Only Phase 3 Architecture</div>
+          <p>Incoming email threads are automatically matched to client email addresses without creating duplicate records.</p>
+          <div className="thread-footnote">Read-Only Email Archive</div>
         </aside>
       </div>
 
@@ -589,7 +589,7 @@ export function SettingsPage({ currentUser, users, gmailStatus, gmailCallbackNot
         <div>
           <div className="eyebrow">PREFERENCES & ADMINISTRATION</div>
           <h1>Settings</h1>
-          <p>Workspace configuration, Phase 3 Gmail connection, team roles, and security audit logs.</p>
+          <p>Workspace configuration, Gmail connection, team access, and security audit logs.</p>
         </div>
       </div>
 
@@ -613,7 +613,7 @@ export function SettingsPage({ currentUser, users, gmailStatus, gmailCallbackNot
           {tab === 'General' && (
             <>
               <h2>Workspace profile</h2>
-              <p>Active Phase 2/3 environment connected to Supabase PostgreSQL, Auth, and Storage.</p>
+              <p>Workspace details and operational configuration.</p>
               <label>Workspace name<input value="Northstar Studio · Canadian CRM Portal" readOnly /></label>
               <label>Default client country<input value="Canada" readOnly /></label>
               <label>Historical record period<input value="January 1, 2026 – June 30, 2026 (plus ongoing)" readOnly /></label>
@@ -718,7 +718,7 @@ export function SettingsPage({ currentUser, users, gmailStatus, gmailCallbackNot
               <h2>Security & activity audit logs</h2>
               <p>All client, lead, project, communication, and follow-up mutations are logged with actor identity.</p>
               <div className="demo-note inline-note" style={{ marginBottom: 14 }}>
-                <ShieldCheck size={14} /> PostgreSQL Row Level Security (RLS) enabled on all tables · Private Storage buckets · Read-only OAuth tokens encrypted server-side.
+                <ShieldCheck size={14} /> Workspace access controls enabled · Private document and email storage · Read-only Gmail access protected server-side.
               </div>
               <div className="table-scroll">
                 <table>

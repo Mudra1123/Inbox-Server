@@ -23,12 +23,12 @@ const statusToneMap = {
 
 const CALLBACK_REASON_MESSAGES = {
   oauth_denied: 'Google authorization was cancelled or denied.',
-  oauth_missing_code: 'Google OAuth callback did not include an authorization code.',
+  oauth_missing_code: 'Google sign-in did not return an authorization code. Please try again.',
   oauth_expired: 'The authorization session expired. Click Connect Company Gmail to try again.',
-  oauth_state_invalid: 'OAuth security verification failed or was already used. Please restart the connection.',
+  oauth_state_invalid: 'Security verification failed or expired. Please restart the Gmail connection.',
   oauth_user_rejected: 'Your workspace account must remain active to complete Gmail authorization.',
-  oauth_not_configured: 'Google OAuth credentials are not configured on the server yet.',
-  oauth_exchange_failed: 'Could not complete token exchange with Google. Please try connecting again.',
+  oauth_not_configured: 'Company Gmail connection is not configured yet. Please contact an administrator.',
+  oauth_exchange_failed: 'Could not complete Google account authorization. Please try connecting again.',
 }
 
 export function getGmailCallbackNotice({ gmail, reason } = {}) {
@@ -50,7 +50,7 @@ export function getGmailStatusSummary(gmailStatus) {
       rawStatus: 'Unavailable',
       badge: 'Unavailable',
       sidebarTitle: 'Gmail Status Unavailable',
-      sidebarMessage: gmailStatus?._fetchError || 'Unable to verify Gmail connection status with API.',
+      sidebarMessage: gmailStatus?._fetchError || 'Unable to verify Gmail connection status right now.',
       sidebarAction: 'Retry Gmail status',
       tone: statusToneMap.Unavailable,
       isConnected: false,
@@ -105,7 +105,7 @@ export function getGmailStatusSummary(gmailStatus) {
       rawStatus: 'Not Connected',
       badge: 'Authorization Pending',
       sidebarTitle: 'Gmail Authorization Pending',
-      sidebarMessage: 'Google OAuth is configured. Ready to authorize the company Gmail account.',
+      sidebarMessage: 'Ready to authorize the company Gmail account.',
       sidebarAction: 'Connect Company Gmail',
       tone: statusToneMap['Authorization Pending'],
       isConnected: false,
@@ -117,7 +117,7 @@ export function getGmailStatusSummary(gmailStatus) {
     rawStatus: 'Not Connected',
     badge: 'Not Connected',
     sidebarTitle: 'Gmail Not Connected',
-    sidebarMessage: 'Google OAuth credentials are not configured on the server yet.',
+    sidebarMessage: 'Company Gmail connection is not yet configured.',
     sidebarAction: 'Review Gmail setup',
     tone: statusToneMap['Not Connected'],
     isConnected: false,
@@ -225,7 +225,7 @@ export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, 
           <div className="eyebrow">COMPANY GMAIL INTEGRATION · READ-ONLY ARCHIVE</div>
           <h2>Company Gmail Connection & 5 GB Email Archive</h2>
           <p>
-            Read-only integration (<code>gmail.readonly</code>). Send, reply, forward, and delete actions remain disabled.
+            Read-only access enabled. Sending, replying, forwarding, and deleting emails are disabled.
           </p>
         </div>
         <div className="gmail-admin-actions">
@@ -273,12 +273,12 @@ export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, 
             <strong>
               {gmailStatus?.oauth_configured
                 ? 'Google account authorization is pending.'
-                : 'Google OAuth configuration is incomplete.'}
+                : 'Gmail connection setup is incomplete.'}
             </strong>
             <span>
               {gmailStatus?.oauth_configured
-                ? ' OAuth credentials are ready on the server. Click Connect Company Gmail to authorize read-only access and import Jan 1 – Jun 30, 2026 emails.'
-                : ' Configure GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI on the server before connecting Gmail.'}
+                ? ' Click Connect Company Gmail to authorize read-only access and import Jan 1 – Jun 30, 2026 emails.'
+                : ' An administrator needs to complete the Gmail configuration before connecting an account.'}
             </span>
           </div>
         </div>
@@ -327,7 +327,7 @@ export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, 
             <HardDrive size={16} />
             <div>
               <strong>Email Archive Storage Quota</strong>
-              <span>Private Supabase Storage bucket (project documents excluded)</span>
+              <span>Dedicated private email archive storage (project documents excluded)</span>
             </div>
             <b>{storage.percent_used}%</b>
           </div>
@@ -381,7 +381,7 @@ export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, 
             </button>
           </div>
           <small className="muted-empty" style={{ display: 'block', marginTop: 8 }}>
-            Imports run in safe resumable batches, deduplicate by Gmail Message & Thread ID, and pause at the 5 GB quota. In Google External Testing mode, refresh tokens expire after 7 days until the app is published or moved to Internal Workspace.
+            Imports run in resumable batches, prevent duplicate messages, and pause automatically if the 5 GB archive limit is reached. Google account authorization may need to be renewed every 7 days.
           </small>
         </div>
       </div>

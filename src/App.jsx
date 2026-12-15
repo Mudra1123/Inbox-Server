@@ -266,7 +266,7 @@ export default function App() {
           <div className="workspace-icon">N</div>
           <div className="workspace-copy">
             <strong>Northstar Studio</strong>
-            <span>Canadian CRM · Phase 2</span>
+            <span>Client &amp; Project Portal</span>
           </div>
           <ChevronDown size={15} />
         </div>
@@ -355,9 +355,9 @@ export default function App() {
           <div className="demo-banner">
             <div>
               <ShieldCheck size={16} />
-              <strong>SUPABASE LIVE · PHASE 2</strong>
+              <strong>NORTHSTAR WORKSPACE</strong>
               <span>
-                Connected to PostgreSQL, Auth, and Storage. Seeded sample records are labeled <code>DEMO</code>.
+                Centralized client directory, project tracking, and company email records.
               </span>
             </div>
             <button onClick={() => loadWorkspaceData()}>

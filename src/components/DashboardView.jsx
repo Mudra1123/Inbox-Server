@@ -1,6 +1,6 @@
 import {
   Activity, AlertTriangle, BellRing, BriefcaseBusiness, CalendarDays, CheckCheck, Clock3,
-  Mail, Plus, ShieldCheck, TrendingUp, UserPlus, Users,
+  Inbox, Mail, Paperclip, Plus, TrendingUp, UserPlus, Users,
 } from 'lucide-react'
 import { GmailIntegrationPanel } from './GmailIntegrationPanel'
 import {
@@ -28,19 +28,25 @@ export function DashboardView({ data, user, gmailStatus, gmailCallbackNotice, lo
     { label: 'Pending', value: k.pending_projects ?? 0, sub: 'New, assigned, on hold', icon: Clock3, tone: 'amber' },
     { label: 'Total conversations', value: k.total_conversations ?? 0, sub: `${k.communication_logs_count ?? 0} logs · ${k.email_conversations ?? 0} threads`, icon: Mail, tone: 'blue' },
     { label: 'Upcoming follow-ups', value: k.upcoming_follow_ups ?? 0, sub: `${k.overdue_follow_ups ?? 0} overdue`, icon: BellRing, tone: k.overdue_follow_ups > 0 ? 'amber' : 'green', attention: k.overdue_follow_ups > 0 },
+    { label: 'Imported emails', value: k.total_emails ?? 0, sub: `${k.unread_emails ?? 0} unread · ${k.incoming_emails ?? 0} in / ${k.outgoing_emails ?? 0} out`, icon: Inbox, tone: 'blue' },
+    { label: 'Unmatched emails', value: k.unmatched_emails ?? 0, sub: `${k.matched_emails ?? 0} matched to clients`, icon: AlertTriangle, tone: (k.unmatched_emails ?? 0) > 0 ? 'amber' : 'green', attention: (k.unmatched_emails ?? 0) > 0 },
+    { label: 'Email attachments', value: k.email_attachments_count ?? 0, sub: `${k.email_conversations ?? 0} email threads`, icon: Paperclip, tone: 'violet' },
   ]
 
   const completionTotal = (charts.project_completion_stats || []).reduce((acc, s) => acc + s.value, 0)
   const completedCount = k.completed_projects ?? 0
   const completionPct = completionTotal ? Math.round((completedCount / completionTotal) * 100) : 0
+  const emailMatchingStats = charts.email_matching_stats || []
+  const emailMatchTotal = (k.matched_emails ?? 0) + (k.unmatched_emails ?? 0)
+  const emailMatchPct = emailMatchTotal ? Math.round(((k.matched_emails ?? 0) / emailMatchTotal) * 100) : 0
 
   return (
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">COMPANY INBOX & CRM PORTAL · REAL-TIME DATABASE</div>
+          <div className="eyebrow">COMPANY INBOX & CRM PORTAL</div>
           <h1>Welcome back, {user?.full_name?.split(' ')[0] || 'Team'}</h1>
-          <p>Live PostgreSQL metrics across clients, leads, projects, communications, and follow-ups.</p>
+          <p>Overview of clients, leads, projects, communications, and scheduled follow-ups.</p>
         </div>
         <div className="heading-actions">
           <button className="button button-secondary" onClick={() => onOpenPage('Monthly archives')}>
@@ -53,7 +59,7 @@ export function DashboardView({ data, user, gmailStatus, gmailCallbackNotice, lo
       </div>
 
       {loading && !data ? (
-        <div className="panel empty-state">Loading live CRM metrics from Supabase...</div>
+        <div className="panel empty-state">Loading dashboard overview...</div>
       ) : (
         <>
           <div className="kpi-grid kpi-grid-crm">
@@ -78,6 +84,90 @@ export function DashboardView({ data, user, gmailStatus, gmailCallbackNotice, lo
             onRefresh={onRefreshGmail}
             notify={notify}
           />
+
+          <div className="dashboard-charts">
+            <section className="panel chart-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Monthly Gmail volume</h2>
+                  <p>Incoming vs outgoing emails · Jan – Jun 2026</p>
+                </div>
+              </div>
+              <div className="chart-legend">
+                <span><i className="legend-dot legend-blue" /> Incoming</span>
+                <span><i className="legend-dot legend-light" /> Outgoing</span>
+              </div>
+              <div className="chart-area">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={charts.monthly_email_volume || []} barGap={5} margin={{ top: 12, right: 4, left: -20, bottom: 0 }}>
+                    <CartesianGrid stroke="#eef1f5" vertical={false} />
+                    <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} dy={8} />
+                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} />
+                    <Tooltip contentStyle={{ border: '1px solid #e8ebf0', borderRadius: 10, fontSize: 12 }} />
+                    <Bar dataKey="incoming" fill="#5978d6" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="outgoing" fill="#3e9b77" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+
+            <section className="panel chart-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Email matching & status</h2>
+                  <p>Client matching & inbox coverage</p>
+                </div>
+                <button className="text-button" onClick={() => onOpenPage('Email inbox')}>Open inbox →</button>
+              </div>
+              <div className="health-visual" style={{ marginTop: 14 }}>
+                <div className="donut-wrap">
+                  <ResponsiveContainer width={116} height={116}>
+                    <PieChart>
+                      <Pie
+                        data={emailMatchingStats.length ? emailMatchingStats : [{ name: 'None', value: 1, color: '#e9edf2' }]}
+                        dataKey="value"
+                        innerRadius={39}
+                        outerRadius={54}
+                        paddingAngle={3}
+                        stroke="none"
+                      >
+                        {(emailMatchingStats.length ? emailMatchingStats : [{ name: 'None', value: 1, color: '#e9edf2' }]).map((item) => (
+                          <Cell key={item.name} fill={item.color} />
+                        ))}
+                      </Pie>
+                    </PieChart>
+                  </ResponsiveContainer>
+                  <div className="donut-label">
+                    <strong>{emailMatchPct}%</strong>
+                    <span>matched</span>
+                  </div>
+                </div>
+                <div className="health-legend">
+                  {emailMatchingStats.length ? (
+                    emailMatchingStats.map((item) => (
+                      <div key={item.name}>
+                        <i style={{ backgroundColor: item.color }} />
+                        {item.name}
+                        <strong>{item.value}</strong>
+                      </div>
+                    ))
+                  ) : (
+                    <div>No emails imported yet</div>
+                  )}
+                  <div>
+                    <i style={{ backgroundColor: '#5978d6' }} />
+                    Unread messages
+                    <strong>{k.unread_emails ?? 0}</strong>
+                  </div>
+                  <div>
+                    <i style={{ backgroundColor: '#8066be' }} />
+                    Attachments
+                    <strong>{k.email_attachments_count ?? 0}</strong>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
 
           <div className="dashboard-charts">
             <section className="panel chart-panel">
@@ -311,9 +401,38 @@ export function DashboardView({ data, user, gmailStatus, gmailCallbackNotice, lo
             </section>
           </div>
 
-          <div className="demo-note">
-            <ShieldCheck size={14} /> Connected to Supabase PostgreSQL · Sample seed records are marked with a <code>DEMO</code> badge.
-          </div>
+          <section className="panel recent-panel" style={{ marginTop: 14 }}>
+            <div className="panel-heading">
+              <div>
+                <h2>Recent imported emails</h2>
+                <p>Latest messages synchronized from the company Gmail account</p>
+              </div>
+              <button className="text-button" onClick={() => onOpenPage('Email inbox')}>View inbox →</button>
+            </div>
+            {(lists.recent_emails || []).length ? (
+              <div className="recent-list">
+                {lists.recent_emails.slice(0, 6).map((em) => (
+                  <div className="deadline-row" key={em.id}>
+                    <div className="deadline-date">
+                      {dateLabel(em.sent_at, { day: '2-digit', month: 'short' }).split(' ').reverse().join(' ')}
+                    </div>
+                    <div className="deadline-info">
+                      <strong>{em.subject || '(No subject)'}</strong>
+                      <span>
+                        {em.from_name || em.from_email || 'Unknown sender'} · {em.client?.company_name || 'Unmatched'} · {em.direction === 'outgoing' ? 'Sent' : 'Inbox'}
+                      </span>
+                    </div>
+                    <span className={`priority-pill ${em.is_unread ? 'pill-upcoming' : ''}`}>
+                      {em.is_unread ? 'Unread' : em.is_matched ? 'Matched' : 'Unmatched'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="muted-empty" style={{ padding: '12px 0' }}>No imported emails recorded yet.</p>
+            )}
+          </section>
+
         </>
       )}
     </>

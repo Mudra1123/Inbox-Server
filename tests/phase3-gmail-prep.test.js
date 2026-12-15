@@ -12,6 +12,7 @@ import {
   getGmailStatusSummary,
 } from '../src/components/GmailIntegrationPanel.jsx'
 import { InboxPage, SettingsPage } from '../src/components/InboxAndSettingsView.jsx'
+import { DashboardView } from '../src/components/DashboardView.jsx'
 import { decryptToken, encryptToken, validateEncryptionKeyConfig } from '../server/utils/tokenCrypto.js'
 import {
   buildGmailDateQuery,
@@ -1730,5 +1731,136 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     expect(appSource).toContain('onOpenSettings={openGmailSettings}')
     expect(appSource).toContain('activeTab={settingsTab}')
     expect(appSource).toContain('onTabChange={setSettingsTab}')
+  })
+
+  it('aggregates imported Gmail KPIs, monthly volume charts, matching stats, and recent emails on the Dashboard', async () => {
+    const store = createPhase3Store()
+    store.tables.conversations.push(
+      {
+        id: 'cccc1111-cccc-4ccc-8ccc-ccccccccccc1',
+        client_id: IDS.client1,
+        gmail_thread_id: 'th-dash-1',
+        subject: 'Maple Project Kickoff',
+        last_message_at: '2026-06-15T12:00:00Z',
+        message_count: 2,
+      },
+      {
+        id: 'cccc2222-cccc-4ccc-8ccc-ccccccccccc2',
+        client_id: null,
+        gmail_thread_id: 'th-dash-2',
+        subject: 'Unmatched Inquiry',
+        last_message_at: '2026-06-18T09:30:00Z',
+        message_count: 1,
+      }
+    )
+    store.tables.emails.push(
+      {
+        id: 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee1',
+        conversation_id: 'cccc1111-cccc-4ccc-8ccc-ccccccccccc1',
+        client_id: IDS.client1,
+        gmail_message_id: 'gm-d1',
+        direction: 'incoming',
+        folder: 'Inbox',
+        from_name: 'Sophie Martin',
+        from_email: 'sophie@maple.ca',
+        subject: 'Maple Project Kickoff',
+        is_unread: true,
+        is_matched: true,
+        sent_at: '2026-06-15T12:00:00Z',
+      },
+      {
+        id: 'eeee2222-eeee-4eee-8eee-eeeeeeeeeee2',
+        conversation_id: 'cccc1111-cccc-4ccc-8ccc-ccccccccccc1',
+        client_id: IDS.client1,
+        gmail_message_id: 'gm-d2',
+        direction: 'outgoing',
+        folder: 'Sent',
+        from_name: 'Northstar Team',
+        from_email: 'inbox@northstar.ca',
+        subject: 'Re: Maple Project Kickoff',
+        is_unread: false,
+        is_matched: true,
+        sent_at: '2026-05-20T15:00:00Z',
+      },
+      {
+        id: 'eeee3333-eeee-4eee-8eee-eeeeeeeeeee3',
+        conversation_id: 'cccc2222-cccc-4ccc-8ccc-ccccccccccc2',
+        client_id: null,
+        gmail_message_id: 'gm-d3',
+        direction: 'incoming',
+        folder: 'Inbox',
+        from_name: 'New Prospect',
+        from_email: 'lead@prospect.ca',
+        subject: 'Unmatched Inquiry',
+        is_unread: true,
+        is_matched: false,
+        sent_at: '2026-06-18T09:30:00Z',
+      }
+    )
+    store.tables.email_attachments.push({
+      id: 'aaaa9999-aaaa-4aaa-8aaa-aaaaaaaaaaa9',
+      email_id: 'eeee1111-eeee-4eee-8eee-eeeeeeeeeee1',
+      file_name: 'brief.pdf',
+      size_bytes: 2048,
+    })
+
+    const app = createApp({
+      getDb: () => store.db,
+      getSystemDb: () => store.db,
+      getStorage: () => store.storage,
+      verifyToken: store.verifyToken,
+      supabaseConfigured: true,
+    })
+
+    const dashRes = await request(app)
+      .get('/api/reports/dashboard')
+      .set('Authorization', 'Bearer emp1-token')
+
+    expect(dashRes.status).toBe(200)
+    expect(dashRes.body.kpis.total_emails).toBe(3)
+    expect(dashRes.body.kpis.unread_emails).toBe(2)
+    expect(dashRes.body.kpis.incoming_emails).toBe(2)
+    expect(dashRes.body.kpis.outgoing_emails).toBe(1)
+    expect(dashRes.body.kpis.matched_emails).toBe(2)
+    expect(dashRes.body.kpis.unmatched_emails).toBe(1)
+    expect(dashRes.body.kpis.email_attachments_count).toBe(1)
+    expect(dashRes.body.kpis.email_conversations).toBe(2)
+
+    const mayVolume = dashRes.body.charts.monthly_email_volume.find((m) => m.monthKey === '2026-05')
+    const junVolume = dashRes.body.charts.monthly_email_volume.find((m) => m.monthKey === '2026-06')
+    expect(mayVolume).toMatchObject({ incoming: 0, outgoing: 1, total: 1 })
+    expect(junVolume).toMatchObject({ incoming: 2, outgoing: 0, total: 2 })
+    expect(dashRes.body.charts.email_matching_stats).toEqual([
+      { name: 'Matched to clients', value: 2, color: '#3e9b77' },
+      { name: 'Unmatched', value: 1, color: '#e8b44d' },
+    ])
+    expect(dashRes.body.lists.recent_emails.map((e) => e.subject)).toEqual([
+      'Unmatched Inquiry',
+      'Maple Project Kickoff',
+      'Re: Maple Project Kickoff',
+    ])
+
+    const html = renderToStaticMarkup(
+      React.createElement(DashboardView, {
+        data: dashRes.body,
+        user: store.tables.users[1],
+        gmailStatus: { status: 'Connected', gmail_account_email: 'inbox@northstar.ca' },
+        loading: false,
+        onOpenPage: () => {},
+        onNewProject: () => {},
+        onCompleteFollowUp: () => {},
+        onRefreshGmail: () => {},
+        notify: () => {},
+      })
+    )
+    expect(html).toContain('Imported emails')
+    expect(html).toContain('Unmatched emails')
+    expect(html).toContain('Email attachments')
+    expect(html).toContain('Monthly Gmail volume')
+    expect(html).toContain('Email matching &amp; status')
+    expect(html).toContain('67%')
+    expect(html).toContain('Recent imported emails')
+    expect(html).toContain('Unmatched Inquiry')
+    expect(html).toContain('Maple Project Kickoff')
   })
 })

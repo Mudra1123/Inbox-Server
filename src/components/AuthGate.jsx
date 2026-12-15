@@ -86,27 +86,19 @@ export function AuthGate({
             <div className="brand-mark"><span /></div>
             <span className="brand-name">northstar<span className="brand-dot">.</span></span>
           </div>
-          <span className="eyebrow">PHASE 2 · SUPABASE SETUP REQUIRED</span>
-          <h1>Connect your Supabase project</h1>
+          <span className="eyebrow">WORKSPACE SETUP REQUIRED</span>
+          <h1>Workspace connection unavailable</h1>
           <p className="auth-subtitle">
-            Phase 2 uses real Supabase Auth, PostgreSQL, and Storage. Configure your local <code>.env</code> file before signing in.
+            Workspace authentication and data services are not configured yet.
           </p>
           <div className="setup-steps">
             <div className="setup-step">
-              <strong>1. Create <code>.env</code> from <code>.env.example</code></strong>
-              <p>Add <code>SUPABASE_URL</code>, <code>SUPABASE_ANON_KEY</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code> (backend only), <code>VITE_SUPABASE_URL</code>, and <code>VITE_SUPABASE_ANON_KEY</code>.</p>
-            </div>
-            <div className="setup-step">
-              <strong>2. Run database migrations</strong>
-              <p>Execute <code>supabase/migrations/001_phase2_schema.sql</code> and <code>supabase/migrations/002_rls_and_storage.sql</code> in your Supabase SQL Editor.</p>
-            </div>
-            <div className="setup-step">
-              <strong>3. Optional demo dataset</strong>
-              <p>Run <code>supabase/seed_demo.sql</code> to load clearly-flagged Canadian demo records (Jan–Jun 2026), then restart the dev server.</p>
+              <strong>Contact your administrator</strong>
+              <p>Please ask your workspace administrator to complete the portal configuration before signing in.</p>
             </div>
           </div>
           <div className="demo-note inline-note">
-            <ShieldCheck size={14} /> Confidential records are protected by Supabase Auth and PostgreSQL Row Level Security. Service-role keys are never exposed in frontend code.
+            <ShieldCheck size={14} /> Access to company records requires verified workspace authentication.
           </div>
         </div>
       </div>
@@ -237,7 +229,7 @@ export function AuthGate({
 
         <div className="auth-security-foot">
           <ShieldCheck size={14} />
-          <span>Protected by Supabase Auth, JWT verification, and PostgreSQL Row Level Security.</span>
+          <span>Protected by encrypted workspace authentication and access controls.</span>
         </div>
       </div>
     </div>

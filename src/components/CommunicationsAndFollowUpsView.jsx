@@ -63,7 +63,7 @@ export function CommunicationsPage({ communications, clients, projects, users, q
         <div>
           <div className="eyebrow">CLIENT COMMUNICATION MANAGEMENT</div>
           <h1>Communication history</h1>
-          <p>Chronological record of client emails, phone calls, meetings, and manual WhatsApp logs (Phase 3 Gmail sync ready).</p>
+          <p>Chronological record of client emails, phone calls, meetings, and logged communications.</p>
         </div>
         <div className="heading-actions">
           <select className="filter-select" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Filter by communication type">
@@ -84,7 +84,7 @@ export function CommunicationsPage({ communications, clients, projects, users, q
         <div className="table-heading">
           <div>
             <h2>Chronological communication log</h2>
-            <span>{filtered.length} recorded interactions · Prepared for automatic Gmail sync in Phase 3</span>
+            <span>{filtered.length} recorded interactions</span>
           </div>
         </div>
         <div className="table-scroll">

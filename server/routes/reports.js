@@ -3,7 +3,7 @@ import { asyncHandler, HttpError, mapSupabaseError } from '../utils/errors.js'
 import { buildCsvBuffer, buildPdfBuffer, buildXlsxBuffer } from '../utils/exporters.js'
 import { canUserAccessClient } from './clients.js'
 import { canAccessProjectDocuments } from './projects.js'
-import { canUserAccessConversation, loadAccessibleProjectLinkContext } from './inbox.js'
+import { canUserAccessConversation, canUserAccessEmail, loadAccessibleProjectLinkContext } from './inbox.js'
 
 const MONTH_DEFS = [
   { index: 1, key: '2026-01', label: 'Jan', name: 'January 2026' },
@@ -40,6 +40,8 @@ export function createReportsRouter({ getDb, requireAuth }) {
       { data: communications, error: cmErr },
       { data: followUps, error: fErr },
       { data: conversations, error: cvErr },
+      { data: emails, error: emErr },
+      { data: emailAttachments, error: attErr },
       linkCtx,
     ] = await Promise.all([
       db
@@ -80,10 +82,30 @@ export function createReportsRouter({ getDb, requireAuth }) {
         .from('conversations')
         .select('id, client_id, subject, last_message_at, client:clients(id, assigned_employee_id)')
         .order('last_message_at', { ascending: false }),
+      db
+        .from('emails')
+        .select(`
+          id,
+          conversation_id,
+          client_id,
+          subject,
+          from_name,
+          from_email,
+          direction,
+          folder,
+          is_unread,
+          is_matched,
+          sent_at,
+          client:clients(id, company_name, assigned_employee_id)
+        `)
+        .order('sent_at', { ascending: false }),
+      db
+        .from('email_attachments')
+        .select('id, email_id, size_bytes'),
       loadAccessibleProjectLinkContext(db, user),
     ])
 
-    const firstErr = cErr || lErr || pErr || cmErr || fErr || cvErr
+    const firstErr = cErr || lErr || pErr || cmErr || fErr || cvErr || emErr || attErr
     if (firstErr) throw mapSupabaseError(firstErr, 'Failed to aggregate report data')
 
     const authorizedClients = (clients || []).filter((c) => canUserAccessClient(user, c))
@@ -93,6 +115,11 @@ export function createReportsRouter({ getDb, requireAuth }) {
     const authorizedConversations = (conversations || []).filter((cv) =>
       canUserAccessConversation(user, cv, [], linkCtx.accessibleConversationIds)
     )
+    const authorizedEmails = (emails || []).filter((em) =>
+      canUserAccessEmail(user, em, linkCtx.accessibleConversationIds)
+    )
+    const authorizedEmailIds = new Set(authorizedEmails.map((em) => em.id))
+    const authorizedAttachments = (emailAttachments || []).filter((att) => authorizedEmailIds.has(att.email_id))
 
     return {
       clients: authorizedClients,
@@ -101,12 +128,23 @@ export function createReportsRouter({ getDb, requireAuth }) {
       communications: authorizedComms,
       followUps: authorizedFollowUps,
       conversations: authorizedConversations,
+      emails: authorizedEmails,
+      emailAttachments: authorizedAttachments,
     }
   }
 
   router.get('/reports/dashboard', requireAuth, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
-    const { clients, leads, projects, communications, followUps, conversations } = await fetchCoreDatasets(db, req.user)
+    const {
+      clients,
+      leads,
+      projects,
+      communications,
+      followUps,
+      conversations,
+      emails,
+      emailAttachments,
+    } = await fetchCoreDatasets(db, req.user)
     const today = new Date().toISOString().slice(0, 10)
 
     const activeClients = clients.filter((c) => c.status === 'Active')
@@ -169,6 +207,47 @@ export function createReportsRouter({ getDb, requireAuth }) {
       .sort((a, b) => String(a.deadline).localeCompare(String(b.deadline)))
       .slice(0, 5)
 
+    const sortedEmails = [...emails].sort((a, b) =>
+      String(b.sent_at || '').localeCompare(String(a.sent_at || ''))
+    )
+    const unreadEmailsCount = emails.filter((e) => Boolean(e.is_unread)).length
+    const incomingEmailsCount = emails.filter((e) => e.direction !== 'outgoing').length
+    const outgoingEmailsCount = emails.filter((e) => e.direction === 'outgoing').length
+    const matchedEmailsCount = emails.filter((e) => Boolean(e.is_matched || e.client_id)).length
+    const unmatchedEmailsCount = emails.length - matchedEmailsCount
+
+    const monthlyEmailVolume = MONTH_DEFS.map((m) => {
+      const monthEmails = emails.filter((e) => ym(e.sent_at) === m.key)
+      const incoming = monthEmails.filter((e) => e.direction !== 'outgoing').length
+      const outgoing = monthEmails.filter((e) => e.direction === 'outgoing').length
+      return {
+        month: m.label,
+        monthKey: m.key,
+        incoming,
+        outgoing,
+        total: monthEmails.length,
+      }
+    })
+
+    const emailMatchingStats = [
+      { name: 'Matched to clients', value: matchedEmailsCount, color: '#3e9b77' },
+      { name: 'Unmatched', value: unmatchedEmailsCount, color: '#e8b44d' },
+    ].filter((item) => item.value > 0)
+
+    const recentEmails = sortedEmails.slice(0, 6).map((e) => ({
+      id: e.id,
+      conversation_id: e.conversation_id,
+      subject: e.subject,
+      from_name: e.from_name,
+      from_email: e.from_email,
+      direction: e.direction,
+      folder: e.folder,
+      is_unread: Boolean(e.is_unread),
+      is_matched: Boolean(e.is_matched || e.client_id),
+      sent_at: e.sent_at,
+      client: e.client ? { id: e.client.id, company_name: e.client.company_name } : null,
+    }))
+
     res.json({
       kpis: {
         total_clients: clients.length,
@@ -181,6 +260,13 @@ export function createReportsRouter({ getDb, requireAuth }) {
         total_conversations: conversations.length + communications.length,
         email_conversations: conversations.length,
         communication_logs_count: communications.length,
+        total_emails: emails.length,
+        unread_emails: unreadEmailsCount,
+        incoming_emails: incomingEmailsCount,
+        outgoing_emails: outgoingEmailsCount,
+        matched_emails: matchedEmailsCount,
+        unmatched_emails: unmatchedEmailsCount,
+        email_attachments_count: emailAttachments.length,
         upcoming_follow_ups: upcomingFollowUpsList.length,
         overdue_follow_ups: overdueFollowUpsList.length,
         lead_conversion_rate: leads.length ? Math.round((convertedLeadsCount / leads.length) * 100) : 0,
@@ -191,12 +277,15 @@ export function createReportsRouter({ getDb, requireAuth }) {
         project_completion_stats: projectCompletionStats,
         client_project_distribution: clientWiseProjectDistribution,
         lead_conversion_stats: leadConversionStats,
+        monthly_email_volume: monthlyEmailVolume,
+        email_matching_stats: emailMatchingStats,
       },
       lists: {
         upcoming_deadlines: upcomingDeadlines,
         upcoming_follow_ups: upcomingFollowUpsList.slice(0, 6),
         overdue_follow_ups: overdueFollowUpsList.slice(0, 6),
         recent_communications: communications.slice(0, 6),
+        recent_emails: recentEmails,
       },
     })
   }))

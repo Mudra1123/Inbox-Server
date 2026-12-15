@@ -95,7 +95,7 @@ export function ProjectsPage({ projects, clients, users, conversations, currentU
         <div className="table-heading project-table-heading">
           <div>
             <h2>Project portfolio</h2>
-            <span>Showing {filtered.length} of {projects.length} database projects</span>
+            <span>Showing {filtered.length} of {projects.length} projects</span>
           </div>
           <div className="project-controls">
             <select aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
@@ -305,7 +305,7 @@ function ProjectDetailDrawer({ projectId, conversations, currentUser, onClose, o
     setBusy(true)
     try {
       await api.uploadProjectDocument(projectId, file)
-      notify(`Uploaded ${file.name} to Supabase Storage`)
+      notify(`Uploaded ${file.name}`)
       await load()
     } catch (err) {
       notify(err.message)
@@ -422,7 +422,7 @@ function ProjectDetailDrawer({ projectId, conversations, currentUser, onClose, o
 
             <div className="drawer-subpanel">
               <div className="drawer-section-heading">
-                <h3>Project documents (Supabase Storage)</h3>
+                <h3>Project documents</h3>
                 <span>{(detail.documents || []).length}</span>
                 <label className="button button-secondary btn-xs" style={{ marginLeft: 'auto', cursor: 'pointer' }}>
                   <Upload size={13} /> Upload file
@@ -469,7 +469,7 @@ function ProjectDetailDrawer({ projectId, conversations, currentUser, onClose, o
                 </div>
               )) : (
                 <p className="muted-empty">
-                  No email threads linked yet. Real Gmail threads will appear for linking after Phase 3 sync.
+                  No email threads linked yet.
                 </p>
               )}
             </div>
@@ -531,7 +531,7 @@ function ProjectFormModal({ initial, clients, users, currentUser, onClose, onSav
         notify('Project updated')
       } else {
         await api.createProject(form)
-        notify('Project created in Supabase PostgreSQL')
+        notify('Project created')
       }
       await onSaved()
     } catch (err) {
@@ -590,7 +590,7 @@ function ProjectFormModal({ initial, clients, users, currentUser, onClose, onSav
         </div>
 
         <div className="modal-footer">
-          <span><ShieldCheck size={14} /> Stored in Supabase PostgreSQL</span>
+          <span><ShieldCheck size={14} /> Assigned projects appear in team timelines</span>
           <div>
             <button type="button" className="button button-secondary" onClick={onClose}>Cancel</button>
             <button type="submit" className="button button-primary" disabled={saving}>
@@ -610,7 +610,7 @@ export function UpdatesPage({ updates }) {
         <div>
           <div className="eyebrow">PROJECT ACTIVITY</div>
           <h1>Project updates</h1>
-          <p>A chronological timeline of real database project milestones and status transitions.</p>
+          <p>A chronological timeline of project milestones and status updates.</p>
         </div>
       </div>
       <section className="panel updates-panel">

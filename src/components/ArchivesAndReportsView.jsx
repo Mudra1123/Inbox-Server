@@ -46,7 +46,7 @@ export function ArchivesPage({ clients, projects, users, notify }) {
         <div>
           <div className="eyebrow">HISTORICAL RECORDS · JAN 1 – JUN 30, 2026</div>
           <h1>Monthly archives</h1>
-          <p>Explore database-backed client onboarding, communications, project delivery, and follow-ups by month.</p>
+          <p>Explore monthly client onboarding, communications, project delivery, and follow-ups.</p>
         </div>
         <div className="heading-actions">
           <select className="filter-select" value={clientId} onChange={(e) => setClientId(e.target.value)} aria-label="Filter archive by client">
@@ -80,7 +80,7 @@ export function ArchivesPage({ clients, projects, users, notify }) {
           ))}
           <div className="archive-lock">
             <ShieldCheck size={16} />
-            <span>Live database<small>Actual PostgreSQL dates</small></span>
+            <span>Historical records<small>Jan – Jun 2026</small></span>
           </div>
         </aside>
 
@@ -247,7 +247,7 @@ export function ReportsPage({ notify }) {
         <div>
           <div className="eyebrow">INSIGHTS & EXPORTS</div>
           <h1>Reports</h1>
-          <p>Generate real database reports and export directly to Excel (.xlsx), PDF (.pdf), or CSV (.csv).</p>
+          <p>Generate business reports and export directly to Excel (.xlsx), PDF (.pdf), or CSV (.csv).</p>
         </div>
       </div>
 
@@ -255,7 +255,7 @@ export function ReportsPage({ notify }) {
         <div className="report-summary-icon"><BarChart3 size={21} /></div>
         <div>
           <h2>January–June 2026 Executive Summary</h2>
-          <p>Consolidated roll-up of clients, communications, project assignments, completions, and follow-ups from PostgreSQL.</p>
+          <p>Consolidated roll-up of clients, communications, project assignments, completions, and follow-ups.</p>
         </div>
         <div className="export-btn-group">
           <button className="button button-secondary" disabled={Boolean(exporting)} onClick={() => handleExport('jan_jun_summary', 'csv')}>
@@ -277,7 +277,7 @@ export function ReportsPage({ notify }) {
             <h3>{title}</h3>
             <p>{desc}</p>
             <div className="report-card-footer">
-              <span>Live PostgreSQL</span>
+              <span>Ready to export</span>
               <div className="export-btn-group">
                 <button disabled={Boolean(exporting)} onClick={() => handleExport(id, 'csv')}>CSV</button>
                 <button disabled={Boolean(exporting)} onClick={() => handleExport(id, 'xlsx')}>Excel</button>
@@ -293,7 +293,7 @@ export function ReportsPage({ notify }) {
           <div className="table-heading">
             <div>
               <h2>Live client-wise project & communication preview</h2>
-              <span>{previewClients.length} clients in database</span>
+              <span>{previewClients.length} clients</span>
             </div>
           </div>
           <div className="table-scroll">

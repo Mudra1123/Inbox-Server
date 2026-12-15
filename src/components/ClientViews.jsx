@@ -115,7 +115,7 @@ export function ClientsPage({ clients, users, currentUser, query, onRefresh, not
         <div className="table-heading">
           <div>
             <h2>{section === 'All' ? 'All clients' : `${section} clients`}</h2>
-            <span>Showing {filtered.length} of {clients.length} records · PostgreSQL live data</span>
+            <span>Showing {filtered.length} of {clients.length} clients</span>
           </div>
         </div>
         <div className="table-scroll">
@@ -360,7 +360,7 @@ function ClientProfileDrawer({ clientId, currentUser, onClose, onEdit, onRefresh
 
             <section className="client-drawer-section">
               <div className="drawer-section-heading">
-                <h3>Synced email history (Phase 3 ready)</h3>
+                <h3>Synced email history</h3>
                 <span>{(detail.emails || []).length}</span>
               </div>
               {(detail.emails || []).length ? detail.emails.map((em) => (
@@ -370,7 +370,7 @@ function ClientProfileDrawer({ clientId, currentUser, onClose, onEdit, onRefresh
                     <span>{em.from_email} · {dateLabel(em.sent_at)}</span>
                   </div>
                 </div>
-              )) : <p className="muted-empty">No synced Gmail messages yet. Gmail sync will populate this automatically in Phase 3.</p>}
+              )) : <p className="muted-empty">No synced Gmail messages for this client yet.</p>}
             </section>
 
             <div className="client-notes">
@@ -418,7 +418,7 @@ function ClientFormModal({ initial, users, currentUser, onClose, onSaved, notify
         notify('Client profile updated')
       } else {
         await api.createClient(form)
-        notify('Canadian client saved to PostgreSQL')
+        notify('Client record saved')
       }
       await onSaved()
     } catch (err) {
@@ -435,7 +435,7 @@ function ClientFormModal({ initial, users, currentUser, onClose, onSaved, notify
           <div>
             <span className="eyebrow">CLIENT MANAGEMENT</span>
             <h2>{isEdit ? `Edit ${initial.company_name}` : 'Add Canadian client'}</h2>
-            <p>Stored permanently in Supabase PostgreSQL with duplicate-email protection.</p>
+            <p>Save client contact details with automatic duplicate-email protection.</p>
           </div>
           <button type="button" className="icon-button" onClick={onClose}><X size={18} /></button>
         </div>
@@ -470,7 +470,7 @@ function ClientFormModal({ initial, users, currentUser, onClose, onSaved, notify
         </div>
 
         <div className="modal-footer">
-          <span><ShieldCheck size={14} /> Saved to Supabase PostgreSQL</span>
+          <span><ShieldCheck size={14} /> Duplicate-email protection active</span>
           <div>
             <button type="button" className="button button-secondary" onClick={onClose}>Cancel</button>
             <button type="submit" className="button button-primary" disabled={saving}>
