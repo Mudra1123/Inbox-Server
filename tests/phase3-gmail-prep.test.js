@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import request from 'supertest'
 import crypto from 'node:crypto'
@@ -9,6 +11,7 @@ import {
   getGmailCallbackNotice,
   getGmailStatusSummary,
 } from '../src/components/GmailIntegrationPanel.jsx'
+import { InboxPage, SettingsPage } from '../src/components/InboxAndSettingsView.jsx'
 import { decryptToken, encryptToken, validateEncryptionKeyConfig } from '../server/utils/tokenCrypto.js'
 import {
   buildGmailDateQuery,
@@ -1651,5 +1654,81 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     expect(badStateRedirect.status).toBe(302)
     expect(badStateRedirect.headers.location).toContain('/?gmail=error&gmail_reason=oauth_state_invalid')
     expect(badStateRedirect.headers.location).not.toContain('secret-auth-code')
+  })
+
+  it('opens Settings directly on the Email integration tab from Manage Gmail sync while preserving all tabs', () => {
+    const connectedGmail = {
+      status: 'Connected',
+      gmail_account_email: 'tejaskpaisoftware@gmail.com',
+      oauth_configured: true,
+      historical_range: { default_from: '2026-01-01', default_to: '2026-06-30' },
+      storage: {
+        quota_bytes: 5 * 1024 * 1024 * 1024,
+        used_bytes: 0,
+        available_bytes: 5 * 1024 * 1024 * 1024,
+        percent_used: 0,
+        email_archive_bytes: 0,
+        attachment_bytes: 0,
+        project_documents_excluded: true,
+      },
+      sync_history: [],
+    }
+    const baseProps = {
+      currentUser: { id: IDS.admin, full_name: 'Admin', email: 'admin@northstar.ca' },
+      users: [{ id: IDS.admin, full_name: 'Admin', email: 'admin@northstar.ca', is_active: true }],
+      gmailStatus: connectedGmail,
+      gmailCallbackNotice: null,
+      onRefreshUsers: () => {},
+      onRefreshGmail: () => {},
+      notify: () => {},
+    }
+
+    // Controlled Email integration tab renders GmailIntegrationPanel with historical import controls
+    const emailIntegrationHtml = renderToStaticMarkup(
+      React.createElement(SettingsPage, { ...baseProps, activeTab: 'Email integration', onTabChange: () => {} })
+    )
+    expect(emailIntegrationHtml).toContain('Historical Email Import')
+    expect(emailIntegrationHtml).toContain('2026-01-01')
+    expect(emailIntegrationHtml).toContain('2026-06-30')
+    expect(emailIntegrationHtml).toContain('Import emails')
+    expect(emailIntegrationHtml).toContain('Sync history (0)')
+
+    // General, Team & access, and Security tabs remain intact and default stays General
+    const defaultGeneralHtml = renderToStaticMarkup(React.createElement(SettingsPage, baseProps))
+    expect(defaultGeneralHtml).toContain('General')
+    expect(defaultGeneralHtml).not.toContain('Sync history (0)')
+
+    const teamHtml = renderToStaticMarkup(
+      React.createElement(SettingsPage, { ...baseProps, activeTab: 'Team & access', onTabChange: () => {} })
+    )
+    expect(teamHtml).toContain('Team &amp; workspace access')
+
+    const securityHtml = renderToStaticMarkup(
+      React.createElement(SettingsPage, { ...baseProps, activeTab: 'Security', onTabChange: () => {} })
+    )
+    expect(securityHtml).toContain('Security &amp; activity audit logs')
+
+    // InboxPage renders the Manage Gmail sync action button
+    const inboxHtml = renderToStaticMarkup(
+      React.createElement(InboxPage, {
+        clients: [],
+        projects: [],
+        currentUser: baseProps.currentUser,
+        gmailStatus: connectedGmail,
+        query: '',
+        onOpenSettings: () => {},
+        notify: () => {},
+      })
+    )
+    expect(inboxHtml).toContain('Manage Gmail sync')
+
+    // App.jsx wires sidebar Manage Gmail sync, InboxPage.onOpenSettings, and SettingsPage controlled tab state
+    const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.jsx'), 'utf8')
+    expect(appSource).toMatch(/const \[settingsTab,\s*setSettingsTab\] = useState\('General'\)/)
+    expect(appSource).toMatch(/const openGmailSettings = \(\) => \{\s*setSettingsTab\('Email integration'\)\s*openPage\('Settings'\)\s*\}/)
+    expect(appSource).toContain('<button onClick={openGmailSettings}>{sidebarGmailSummary.sidebarAction}')
+    expect(appSource).toContain('onOpenSettings={openGmailSettings}')
+    expect(appSource).toContain('activeTab={settingsTab}')
+    expect(appSource).toContain('onTabChange={setSettingsTab}')
   })
 })

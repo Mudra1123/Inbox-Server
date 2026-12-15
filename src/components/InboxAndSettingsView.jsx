@@ -524,9 +524,14 @@ function ConversationDrawer({ conversationId, projects, onClose, onLinked, notif
   )
 }
 
-export function SettingsPage({ currentUser, users, gmailStatus, gmailCallbackNotice, onRefreshUsers, onRefreshGmail, notify }) {
+export function SettingsPage({ currentUser, users, gmailStatus, gmailCallbackNotice, onRefreshUsers, onRefreshGmail, notify, activeTab, onTabChange }) {
   const visibleTabs = ['General', 'Email integration', 'Team & access', 'Security']
-  const [tab, setTab] = useState('General')
+  const [localTab, setLocalTab] = useState(activeTab || 'General')
+  const tab = activeTab !== undefined ? activeTab : localTab
+  const setTab = (nextTab) => {
+    setLocalTab(nextTab)
+    if (onTabChange) onTabChange(nextTab)
+  }
   const [syncHistory, setSyncHistory] = useState([])
   const [activityLogs, setActivityLogs] = useState([])
   const [matchEmail, setMatchEmail] = useState('')

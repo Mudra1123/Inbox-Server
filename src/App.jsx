@@ -58,6 +58,7 @@ export default function App() {
   const [rejectedAuthError, setRejectedAuthError] = useState('')
 
   const [page, setPage] = useState('Dashboard')
+  const [settingsTab, setSettingsTab] = useState('General')
   const [query, setQuery] = useState('')
   const [notice, setNotice] = useState('')
   const [mobileNav, setMobileNav] = useState(false)
@@ -191,6 +192,11 @@ export default function App() {
     setMobileNav(false)
   }
 
+  const openGmailSettings = () => {
+    setSettingsTab('Email integration')
+    openPage('Settings')
+  }
+
   const handleLogout = async () => {
     if (supabase) await supabase.auth.signOut()
     lastVerifiedTokenRef.current = null
@@ -293,7 +299,7 @@ export default function App() {
           <div className="gmail-card">
             <div className="gmail-status"><span className="status-dot" /> {sidebarGmailSummary.sidebarTitle}</div>
             <p>{sidebarGmailSummary.sidebarMessage}</p>
-            <button onClick={() => openPage('Settings')}>{sidebarGmailSummary.sidebarAction} <ArrowUpRight size={13} /></button>
+            <button onClick={openGmailSettings}>{sidebarGmailSummary.sidebarAction} <ArrowUpRight size={13} /></button>
           </div>
 
           <button className="help-link" onClick={handleLogout}>
@@ -380,7 +386,7 @@ export default function App() {
               currentUser={currentUser}
               gmailStatus={gmailStatus}
               query={query}
-              onOpenSettings={() => openPage('Settings')}
+              onOpenSettings={openGmailSettings}
               notify={notify}
             />
           )}
@@ -459,6 +465,8 @@ export default function App() {
               clients={clients}
               gmailStatus={gmailStatus}
               gmailCallbackNotice={gmailCallbackNotice}
+              activeTab={settingsTab}
+              onTabChange={setSettingsTab}
               onRefreshUsers={loadWorkspaceData}
               onRefreshGmail={loadWorkspaceData}
               notify={notify}
