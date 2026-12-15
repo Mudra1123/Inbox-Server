@@ -4,6 +4,8 @@ import { asyncHandler, HttpError, mapSupabaseError } from '../utils/errors.js'
 import { logActivity } from '../utils/activity.js'
 import {
   buildGoogleOAuthUrl,
+  createGoogleOAuthExchange,
+  createLiveGmailClient,
   createOAuthStateManager,
   DEFAULT_HISTORICAL_FROM,
   DEFAULT_HISTORICAL_TO,
@@ -18,6 +20,46 @@ import {
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+function wantsHtmlResponse(req) {
+  return Boolean(req.headers.accept && String(req.headers.accept).includes('text/html'))
+}
+
+function resolveFrontendRedirectBase(req) {
+  const allowedOrigins = String(env.corsOrigin || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/$/, ''))
+    .filter((o) => o.startsWith('http://') || o.startsWith('https://'))
+
+  const fwdProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim()
+  const fwdHost = String(req.headers['x-forwarded-host'] || req.get?.('host') || '').split(',')[0].trim()
+  const requestOrigin = fwdHost ? `${fwdProto}://${fwdHost}` : ''
+
+  if (requestOrigin && allowedOrigins.includes(requestOrigin)) {
+    return requestOrigin
+  }
+  const nonLocalOrigin = allowedOrigins.find((o) => !o.includes('localhost') && !o.includes('127.0.0.1'))
+  if (requestOrigin && requestOrigin.startsWith('https://') && nonLocalOrigin) {
+    return nonLocalOrigin
+  }
+  if (allowedOrigins.length > 0) {
+    return allowedOrigins[0]
+  }
+  return ''
+}
+
+function mapOAuthCallbackErrorReason(err) {
+  const msg = String(err?.message || '').toLowerCase()
+  if (msg.includes('denied') || msg.includes('access_denied')) return 'oauth_denied'
+  if (msg.includes('missing authorization code')) return 'oauth_missing_code'
+  if (msg.includes('expired')) return 'oauth_expired'
+  if (msg.includes('state')) return 'oauth_state_invalid'
+  if (msg.includes('inactive') || msg.includes('no longer exists') || msg.includes('company user')) {
+    return 'oauth_user_rejected'
+  }
+  if (msg.includes('not configured')) return 'oauth_not_configured'
+  return 'oauth_exchange_failed'
+}
+
 export function createGmailRouter({
   getDb,
   getSystemDb,
@@ -31,8 +73,15 @@ export function createGmailRouter({
   includeProjectDocs,
 } = {}) {
   const router = express.Router()
-  const stateManager = externalStateManager || createOAuthStateManager()
   const resolveSystemDb = () => (getSystemDb ? getSystemDb() : getDb())
+  const stateManager =
+    externalStateManager ||
+    createOAuthStateManager({
+      getDb: resolveSystemDb,
+      requirePersistentStore: true,
+    })
+  const resolveOAuthExchange = oauthExchange || createGoogleOAuthExchange()
+  const resolveGmailClientFactory = gmailClientFactory || ((systemDb) => createLiveGmailClient(systemDb))
 
   const isOAuthReady = () =>
     oauthConfigured !== undefined ? Boolean(oauthConfigured) : isGoogleOAuthConfigured()
@@ -48,6 +97,9 @@ export function createGmailRouter({
   }))
 
   router.post('/gmail/oauth/start', requireAuth, asyncHandler(async (req, res) => {
+    if (!['admin', 'employee'].includes(req.user?.role)) {
+      throw new HttpError(403, 'Active company user access required to connect Gmail.')
+    }
     if (!isOAuthReady()) {
       throw new HttpError(
         400,
@@ -55,7 +107,7 @@ export function createGmailRouter({
       )
     }
 
-    const state = stateManager.issueState(req.user.id)
+    const state = await stateManager.issueState(req.user.id)
     const authUrl = buildGoogleOAuthUrl({
       clientId: env.googleClientId || req.body?.client_id_override,
       redirectUri: env.googleRedirectUri,
@@ -80,68 +132,79 @@ export function createGmailRouter({
   }))
 
   router.get('/gmail/oauth/callback', asyncHandler(async (req, res) => {
-    const { code, state, error: oauthErr } = req.query
-    if (oauthErr) {
-      throw new HttpError(400, `Google authorization was denied or failed: ${String(oauthErr)}`)
+    try {
+      const { code, state, error: oauthErr } = req.query
+      if (oauthErr) {
+        throw new HttpError(400, `Google authorization was denied or failed: ${String(oauthErr)}`)
+      }
+      if (!code) {
+        throw new HttpError(400, 'Missing authorization code from Google OAuth callback.')
+      }
+
+      const verifiedState = await stateManager.verifyState(String(state || ''))
+      const db = resolveSystemDb()
+
+      const { data: activeUser, error: userErr } = await db
+        .from('users')
+        .select('id, email, role, is_active')
+        .eq('id', verifiedState.userId)
+        .maybeSingle()
+
+      if (userErr || !activeUser) {
+        throw new HttpError(403, 'OAuth user record no longer exists.')
+      }
+      if (!activeUser.is_active) {
+        throw new HttpError(403, 'OAuth callback rejected: user account is inactive.')
+      }
+      if (!['admin', 'employee'].includes(activeUser.role)) {
+        throw new HttpError(403, 'OAuth callback rejected: company user access required.')
+      }
+
+      if (!isOAuthReady() && !oauthExchange) {
+        throw new HttpError(400, 'Google OAuth credentials are not configured on the server.')
+      }
+
+      const tokens = await resolveOAuthExchange({
+        code: String(code),
+        redirectUri: env.googleRedirectUri,
+      })
+
+      const conn = await saveGmailOAuthTokens(db, {
+        userId: verifiedState.userId,
+        gmailAccountEmail: tokens.email || env.gmailAccountEmail,
+        accessToken: tokens.access_token,
+        refreshToken: tokens.refresh_token,
+        expiresAt: tokens.expires_at,
+      })
+
+      await logActivity(db, {
+        actor: { id: verifiedState.userId, email: tokens.email || activeUser.email || null },
+        action: 'gmail.connected',
+        entityType: 'gmail_connection',
+        entityId: conn.id,
+        summary: `Connected read-only Gmail account ${conn.gmail_account_email || ''}`.trim(),
+        metadata: { scope: GMAIL_READONLY_SCOPE },
+      })
+
+      if (wantsHtmlResponse(req)) {
+        const base = resolveFrontendRedirectBase(req)
+        return res.redirect(302, `${base}/?gmail=connected`)
+      }
+
+      res.json({
+        connected: true,
+        status: conn.status,
+        gmail_account_email: conn.gmail_account_email,
+        scope: conn.scope,
+      })
+    } catch (err) {
+      if (wantsHtmlResponse(req)) {
+        const base = resolveFrontendRedirectBase(req)
+        const safeReason = mapOAuthCallbackErrorReason(err)
+        return res.redirect(302, `${base}/?gmail=error&gmail_reason=${encodeURIComponent(safeReason)}`)
+      }
+      throw err
     }
-    if (!code) {
-      throw new HttpError(400, 'Missing authorization code from Google OAuth callback.')
-    }
-
-    const verifiedState = stateManager.verifyState(String(state || ''))
-    const db = resolveSystemDb()
-
-    const { data: activeUser, error: userErr } = await db
-      .from('users')
-      .select('id, email, is_active')
-      .eq('id', verifiedState.userId)
-      .maybeSingle()
-
-    if (userErr || !activeUser) {
-      throw new HttpError(403, 'OAuth user record no longer exists.')
-    }
-    if (!activeUser.is_active) {
-      throw new HttpError(403, 'OAuth callback rejected: user account is inactive.')
-    }
-
-    if (!isOAuthReady() && !oauthExchange) {
-      throw new HttpError(400, 'Google OAuth credentials are not configured on the server.')
-    }
-    if (!oauthExchange) {
-      throw new HttpError(
-        503,
-        'Live Google token exchange is held until your mentor configures credentials and connects the official Gmail account.'
-      )
-    }
-
-    const tokens = await oauthExchange({
-      code: String(code),
-      redirectUri: env.googleRedirectUri,
-    })
-
-    const conn = await saveGmailOAuthTokens(db, {
-      userId: verifiedState.userId,
-      gmailAccountEmail: tokens.email || env.gmailAccountEmail,
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      expiresAt: tokens.expires_at,
-    })
-
-    await logActivity(db, {
-      actor: { id: verifiedState.userId, email: tokens.email || null },
-      action: 'gmail.connected',
-      entityType: 'gmail_connection',
-      entityId: conn.id,
-      summary: `Connected read-only Gmail account ${conn.gmail_account_email || ''}`.trim(),
-      metadata: { scope: GMAIL_READONLY_SCOPE },
-    })
-
-    res.json({
-      connected: true,
-      status: conn.status,
-      gmail_account_email: conn.gmail_account_email,
-      scope: conn.scope,
-    })
   }))
 
   router.post('/gmail/disconnect', requireAuth, asyncHandler(async (req, res) => {
@@ -212,9 +275,14 @@ export function createGmailRouter({
       throw new HttpError(400, 'Invalid import date range. Use YYYY-MM-DD with date_from <= date_to.')
     }
 
+    const pageSize = req.body?.page_size !== undefined ? Math.min(50, Math.max(1, Number(req.body.page_size))) : undefined
+    const maxPages = req.body?.max_pages !== undefined ? Math.min(10, Math.max(1, Number(req.body.max_pages))) : undefined
+    const timeBudgetMs = req.body?.time_budget_ms !== undefined ? Math.min(30000, Math.max(500, Number(req.body.time_budget_ms))) : undefined
+    const initialPageToken = req.body?.page_token ? String(req.body.page_token) : null
+
     const db = resolveSystemDb()
     const storage = getStorage ? getStorage() : db.storage
-    const gmailClient = gmailClientFactory ? await gmailClientFactory(db) : null
+    const gmailClient = await resolveGmailClientFactory(db)
 
     const run = await runHistoricalGmailImport({
       db,
@@ -225,6 +293,10 @@ export function createGmailRouter({
       dateTo,
       quotaBytes,
       includeProjectDocs,
+      initialPageToken,
+      ...(pageSize !== undefined ? { pageSize } : {}),
+      ...(maxPages !== undefined ? { maxPages } : {}),
+      ...(timeBudgetMs !== undefined ? { timeBudgetMs } : {}),
     })
 
     await logActivity(db, {
@@ -232,7 +304,7 @@ export function createGmailRouter({
       action: 'gmail.import_completed',
       entityType: 'email_sync_history',
       entityId: run.id,
-      summary: `Imported ${run.messages_fetched - run.duplicates_skipped} emails (${run.duplicates_skipped} duplicates skipped) for ${dateFrom} to ${dateTo}`,
+      summary: `Imported ${run.messages_fetched - run.duplicates_skipped} emails (${run.duplicates_skipped} duplicates skipped) for ${dateFrom} to ${dateTo}${run.next_page_token ? ' (more pages remaining)' : ''}`,
     })
 
     res.status(201).json({ sync_run: run })
@@ -240,31 +312,40 @@ export function createGmailRouter({
 
   router.post('/gmail/import/:id/retry', requireAuth, asyncHandler(async (req, res) => {
     const db = resolveSystemDb()
-    const { data: failedRun, error } = await db
+    const { data: prevRun, error } = await db
       .from('email_sync_history')
       .select('*')
       .eq('id', req.params.id)
       .single()
 
     if (error) throw mapSupabaseError(error, 'Sync run not found')
-    if (failedRun.status !== 'failed') {
-      throw new HttpError(400, 'Only failed import runs can be retried.')
+    const canResume = prevRun.status === 'failed' || (prevRun.status === 'completed' && Boolean(prevRun.next_page_token))
+    if (!canResume) {
+      throw new HttpError(400, 'Only failed or resumable paginated import runs can be retried.')
     }
 
     const storage = getStorage ? getStorage() : db.storage
-    const gmailClient = gmailClientFactory ? await gmailClientFactory(db) : null
+    const gmailClient = await resolveGmailClientFactory(db)
 
     const run = await runHistoricalGmailImport({
       db,
       storage,
       gmailClient,
       actor: req.user,
-      dateFrom: failedRun.date_from || DEFAULT_HISTORICAL_FROM,
-      dateTo: failedRun.date_to || DEFAULT_HISTORICAL_TO,
+      dateFrom: prevRun.date_from || DEFAULT_HISTORICAL_FROM,
+      dateTo: prevRun.date_to || DEFAULT_HISTORICAL_TO,
       quotaBytes,
       includeProjectDocs,
-      retryOfId: failedRun.id,
-      initialPageToken: failedRun.next_page_token || null,
+      retryOfId: prevRun.id,
+      initialPageToken: prevRun.next_page_token || null,
+    })
+
+    await logActivity(db, {
+      actor: req.user,
+      action: prevRun.status === 'failed' ? 'gmail.import_retried' : 'gmail.import_resumed',
+      entityType: 'email_sync_history',
+      entityId: run.id,
+      summary: `Resumed import (${run.messages_fetched - run.duplicates_skipped} new emails stored${run.next_page_token ? '; more pages remaining' : ''})`,
     })
 
     res.status(201).json({ sync_run: run })

@@ -1,11 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import request from 'supertest'
 import crypto from 'node:crypto'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { createApp } from '../server/app.js'
 import {
+  GmailIntegrationPanel,
+  getGmailCallbackNotice,
+  getGmailStatusSummary,
+} from '../src/components/GmailIntegrationPanel.jsx'
+import { decryptToken, encryptToken, validateEncryptionKeyConfig } from '../server/utils/tokenCrypto.js'
+import {
+  buildGmailDateQuery,
   claimGmailSyncLock,
   commitEmailStorageReservation,
+  createGoogleOAuthExchange,
+  createLiveGmailClient,
   createOAuthStateManager,
+  extractGmailMimeContent,
+  parseEmailAddressList,
+  saveGmailOAuthTokens,
 } from '../server/services/gmailService.js'
 
 const IDS = {
@@ -42,6 +56,7 @@ function createPhase3Store() {
     communication_logs: [],
     follow_ups: [],
     gmail_connections: [],
+    gmail_oauth_states: [],
     email_sync_history: [],
     email_storage_reservations: [],
     conversations: [],
@@ -293,6 +308,17 @@ function createPhase3Store() {
       const row = tables.email_storage_reservations.find((r) => r.id === params.p_reservation_id && r.status === 'reserved')
       if (row) row.status = 'released'
       return { data: null, error: null }
+    }
+
+    if (fnName === 'consume_gmail_oauth_state') {
+      const nowMs = Date.now()
+      tables.gmail_oauth_states = tables.gmail_oauth_states.filter((s) => new Date(s.expires_at).getTime() > nowMs)
+      const row = tables.gmail_oauth_states.find(
+        (s) => s.nonce === params.p_nonce && s.user_id === params.p_user_id && !s.consumed_at
+      )
+      if (!row) return { data: false, error: null }
+      row.consumed_at = new Date().toISOString()
+      return { data: true, error: null }
     }
 
     throw new Error(`Unknown RPC ${fnName}`)
@@ -1119,5 +1145,511 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     expect(logEntry.actor_id).toBe(IDS.emp1)
     expect(logEntry.entity_id).toBe(authorizedConnId)
     expect(JSON.stringify(logEntry)).not.toContain('enc-access')
+  })
+
+  it('validates persistent OAuth state across separate Vercel serverless instances (zero in-memory reliance)', async () => {
+    const store = createPhase3Store()
+
+    // Two completely independent Express app instances sharing ONLY store.db (simulating Vercel serverless instances)
+    const appInstanceA = createApp({
+      getDb: () => store.db,
+      getSystemDb: () => store.db,
+      getStorage: () => store.storage,
+      verifyToken: store.verifyToken,
+      supabaseConfigured: true,
+      oauthConfigured: true,
+      oauthExchange: async ({ code }) => ({
+        email: 'company@tejaskpaisoftware.com',
+        access_token: `access-for-${code}`,
+        refresh_token: 'refresh-tok-1',
+        expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+      }),
+    })
+
+    const appInstanceB = createApp({
+      getDb: () => store.db,
+      getSystemDb: () => store.db,
+      getStorage: () => store.storage,
+      verifyToken: store.verifyToken,
+      supabaseConfigured: true,
+      oauthConfigured: true,
+      oauthExchange: async ({ code }) => ({
+        email: 'company@tejaskpaisoftware.com',
+        access_token: `access-for-${code}`,
+        refresh_token: 'refresh-tok-1',
+        expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+      }),
+    })
+
+    // 1. Start OAuth on Instance A -> persists single-use nonce in gmail_oauth_states
+    const startRes = await request(appInstanceA)
+      .post('/api/gmail/oauth/start')
+      .set('Authorization', 'Bearer emp1-token')
+      .send({ client_id_override: 'test-client-id' })
+    expect(startRes.status).toBe(200)
+    expect(store.tables.gmail_oauth_states).toHaveLength(1)
+    expect(store.tables.gmail_oauth_states[0].consumed_at).toBeUndefined()
+
+    // 2. Callback lands on DIFFERENT Instance B -> consumes DB nonce, encrypts & stores tokens
+    const cbRes = await request(appInstanceB).get(
+      `/api/gmail/oauth/callback?code=google-auth-code-1&state=${encodeURIComponent(startRes.body.state)}`
+    )
+    expect(cbRes.status).toBe(200)
+    expect(cbRes.body).toMatchObject({
+      connected: true,
+      status: 'Connected',
+      gmail_account_email: 'company@tejaskpaisoftware.com',
+    })
+    expect(store.tables.gmail_oauth_states[0].consumed_at).toBeTruthy()
+    expect(store.tables.gmail_connections[0].encrypted_access_token).not.toContain('access-for-google-auth-code-1')
+
+    // 3. Replay on Instance A OR Instance B is rejected cleanly with 403
+    const replayA = await request(appInstanceA).get(
+      `/api/gmail/oauth/callback?code=google-auth-code-1&state=${encodeURIComponent(startRes.body.state)}`
+    )
+    expect(replayA.status).toBe(403)
+
+    // 4. Browser HTML navigation callback redirects back cleanly instead of returning raw JSON
+    const startHtml = await request(appInstanceA)
+      .post('/api/gmail/oauth/start')
+      .set('Authorization', 'Bearer admin-token')
+      .send({ client_id_override: 'test-client-id' })
+    const htmlCb = await request(appInstanceB)
+      .get(`/api/gmail/oauth/callback?code=code-html&state=${encodeURIComponent(startHtml.body.state)}`)
+      .set('Accept', 'text/html,application/xhtml+xml')
+    expect(htmlCb.status).toBe(302)
+    expect(htmlCb.headers.location).toContain('/?gmail=connected')
+
+    // 5. Missing code or Google error parameter returns 400
+    expect((await request(appInstanceB).get('/api/gmail/oauth/callback?error=access_denied')).status).toBe(400)
+    expect((await request(appInstanceB).get('/api/gmail/oauth/callback?state=abc')).status).toBe(400)
+
+    // 6. Client role cannot initiate OAuth or pass callback
+    const clientStart = await request(appInstanceA)
+      .post('/api/gmail/oauth/start')
+      .set('Authorization', 'Bearer client-token')
+      .send({ client_id_override: 'test-client-id' })
+    expect(clientStart.status).toBe(403)
+
+    // 7. Expired state is rejected cleanly
+    const expiredMgr = createOAuthStateManager({ getDb: () => store.db, ttlMs: -1000, requirePersistentStore: true })
+    const expState = await expiredMgr.issueState(IDS.admin)
+    await expect(expiredMgr.verifyState(expState)).rejects.toMatchObject({ status: 400 })
+  })
+
+  it('performs Google OAuth token exchange and read-only Gmail API listing, MIME parsing, token refresh, and error handling', async () => {
+    const store = createPhase3Store()
+    const encSecret = 'unit-test-aes-256-gcm-secret-key'
+
+    // 1. Google OAuth exchange success + safe error handling
+    const exchange = createGoogleOAuthExchange({
+      googleConfig: {
+        clientId: 'google-client-id-test',
+        clientSecret: 'super-secret-client-secret',
+        redirectUri: 'https://inbox-server-hdxe.vercel.app/api/gmail/oauth/callback',
+      },
+      oauth2ClientFactory: () => ({
+        setCredentials: () => {},
+        getToken: async (code) => {
+          if (code === 'bad-code') {
+            const err = new Error('invalid_grant')
+            err.response = { data: { error: 'invalid_grant', error_description: 'Code was already redeemed.' } }
+            throw err
+          }
+          if (code === 'no-token') return { tokens: {} }
+          return {
+            tokens: {
+              access_token: 'live-google-access-token',
+              refresh_token: 'live-google-refresh-token',
+              expiry_date: Date.now() + 3600 * 1000,
+            },
+          }
+        },
+      }),
+      gmailFactory: () => ({
+        users: {
+          getProfile: async () => ({ data: { emailAddress: 'inbox@tejaskpaisoftware.com' } }),
+        },
+      }),
+    })
+
+    const exchanged = await exchange({ code: 'valid-auth-code' })
+    expect(exchanged.email).toBe('inbox@tejaskpaisoftware.com')
+    expect(exchanged.access_token).toBe('live-google-access-token')
+    expect(exchanged.refresh_token).toBe('live-google-refresh-token')
+    expect(exchanged.expires_at).toBeTruthy()
+
+    await expect(exchange({ code: 'bad-code' })).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining('Code was already redeemed'),
+    })
+    await expect(exchange({ code: 'no-token' })).rejects.toMatchObject({ status: 502 })
+
+    // 2. Date query, email address parser, and recursive MIME extractor helpers
+    expect(buildGmailDateQuery('2026-01-01', '2026-06-30')).toBe('after:2026/01/01 before:2026/07/01')
+    expect(parseEmailAddressList('"Martin, Sophie" <sophie@maple.ca>, billing@maple.ca')).toEqual([
+      { name: 'Martin, Sophie', email: 'sophie@maple.ca' },
+      { name: null, email: 'billing@maple.ca' },
+    ])
+
+    const b64Text = Buffer.from('Hello from Maple Studio', 'utf8').toString('base64url')
+    const b64Html = Buffer.from('<p>Hello HTML</p>', 'utf8').toString('base64url')
+    const parsedMime = extractGmailMimeContent({
+      mimeType: 'multipart/mixed',
+      parts: [
+        {
+          mimeType: 'multipart/alternative',
+          parts: [
+            { mimeType: 'text/plain', body: { data: b64Text } },
+            { mimeType: 'text/html', body: { data: b64Html } },
+          ],
+        },
+        {
+          filename: 'scope.pdf',
+          mimeType: 'application/pdf',
+          body: { attachmentId: 'att-gmail-1', size: 12 },
+        },
+      ],
+    })
+    expect(parsedMime.bodyText).toBe('Hello from Maple Studio')
+    expect(parsedMime.bodyHtml).toBe('<p>Hello HTML</p>')
+    expect(parsedMime.attachments).toHaveLength(1)
+    expect(parsedMime.attachments[0].file_name).toBe('scope.pdf')
+
+    // 3. Store encrypted expired token -> createLiveGmailClient proactively refreshes, persists AES-256-GCM token, and imports via 5 GB quota
+    await saveGmailOAuthTokens(store.db, {
+      userId: IDS.admin,
+      gmailAccountEmail: 'inbox@tejaskpaisoftware.com',
+      accessToken: 'expired-access-token',
+      refreshToken: 'valid-refresh-token',
+      expiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      encryptionSecret: encSecret,
+    })
+
+    let listCalledWithQ = null
+    let refreshCount = 0
+    const attBytes = Buffer.from('%PDF-1.4 mock', 'utf8')
+
+    const liveClient = await createLiveGmailClient(store.db, {
+      encryptionSecret: encSecret,
+      googleConfig: {
+        clientId: 'cid',
+        clientSecret: 'csec',
+        redirectUri: 'https://inbox-server-hdxe.vercel.app/api/gmail/oauth/callback',
+      },
+      oauth2ClientFactory: () => ({
+        setCredentials: () => {},
+        on: () => {},
+        refreshAccessToken: async () => {
+          refreshCount += 1
+          return {
+            credentials: {
+              access_token: 'fresh-refreshed-access-token',
+              expiry_date: Date.now() + 3600 * 1000,
+            },
+          }
+        },
+      }),
+      gmailFactory: () => ({
+        users: {
+          messages: {
+            list: async ({ q }) => {
+              listCalledWithQ = q
+              return { data: { messages: [{ id: 'gmail-msg-100' }], nextPageToken: null } }
+            },
+            get: async ({ id }) => ({
+              data: {
+                id,
+                threadId: 'gmail-th-100',
+                internalDate: String(Date.parse('2026-03-15T14:30:00Z')),
+                snippet: 'Maple Studio proposal',
+                sizeEstimate: 256,
+                labelIds: ['INBOX', 'UNREAD'],
+                payload: {
+                  mimeType: 'multipart/mixed',
+                  headers: [
+                    { name: 'From', value: '"Sophie Martin" <sophie@maple.ca>' },
+                    { name: 'To', value: 'inbox@tejaskpaisoftware.com' },
+                    { name: 'Cc', value: 'billing@maple.ca' },
+                    { name: 'Subject', value: 'Proposal Review' },
+                  ],
+                  parts: [
+                    { mimeType: 'text/plain', body: { data: b64Text } },
+                    {
+                      filename: 'scope.pdf',
+                      mimeType: 'application/pdf',
+                      body: { attachmentId: 'att-gmail-1', size: attBytes.length },
+                    },
+                  ],
+                },
+              },
+            }),
+            attachments: {
+              get: async () => ({ data: { data: attBytes.toString('base64url') } }),
+            },
+          },
+        },
+      }),
+    })
+
+    // Strictly read-only: no send, reply, forward, or delete methods exposed
+    expect(Object.keys(liveClient)).toEqual(['listHistoricalMessages'])
+    expect(refreshCount).toBe(1)
+    expect(store.tables.gmail_connections[0].encrypted_access_token).not.toContain('fresh-refreshed-access-token')
+
+    const app = createApp({
+      getDb: () => store.db,
+      getSystemDb: () => store.db,
+      getStorage: () => store.storage,
+      verifyToken: store.verifyToken,
+      supabaseConfigured: true,
+      emailQuotaBytes: 100000,
+      gmailClientFactory: async () => liveClient,
+    })
+
+    const importRes = await request(app)
+      .post('/api/gmail/import')
+      .set('Authorization', 'Bearer emp1-token')
+      .send({ date_from: '2026-01-01', date_to: '2026-06-30' })
+
+    expect(importRes.status).toBe(201)
+    expect(listCalledWithQ).toBe('after:2026/01/01 before:2026/07/01')
+    expect(importRes.body.sync_run.messages_fetched).toBe(1)
+    expect(importRes.body.sync_run.attachments_stored).toBe(1)
+    expect(store.tables.emails[0].from_email).toBe('sophie@maple.ca')
+    expect(store.tables.emails[0].client_id).toBe(IDS.client1)
+    expect(store.tables.email_attachments[0].size_bytes).toBe(attBytes.length)
+
+    // 4. Refresh failure raises clean 401 without leaking secret tokens
+    await saveGmailOAuthTokens(store.db, {
+      userId: IDS.admin,
+      gmailAccountEmail: 'inbox@tejaskpaisoftware.com',
+      accessToken: 'expired-tok',
+      refreshToken: 'revoked-refresh-tok',
+      expiresAt: new Date(Date.now() - 60000).toISOString(),
+      encryptionSecret: encSecret,
+    })
+    await expect(
+      createLiveGmailClient(store.db, {
+        encryptionSecret: encSecret,
+        googleConfig: { clientId: 'cid', clientSecret: 'csec', redirectUri: 'https://x/cb' },
+        oauth2ClientFactory: () => ({
+          setCredentials: () => {},
+          on: () => {},
+          refreshAccessToken: async () => {
+            throw new Error('Token has been expired or revoked.')
+          },
+        }),
+      })
+    ).rejects.toMatchObject({ status: 401 })
+  })
+
+  it('remediation: handles multi-page resumable Gmail imports, transient 429 retries, OAuth browser redirects, encryption validation, and Gmail UI status/Retry states', async () => {
+    // 1. Encryption key validation without secret exposure & key mismatch protection
+    const missingCfg = validateEncryptionKeyConfig({ encryptionKey: '', fallbackKey: '' })
+    expect(missingCfg.valid).toBe(false)
+
+    const fallbackCfg = validateEncryptionKeyConfig({ encryptionKey: '', fallbackKey: 'a'.repeat(40) })
+    expect(fallbackCfg.valid).toBe(true)
+    expect(fallbackCfg.using_fallback).toBe(true)
+    expect(fallbackCfg.warning).toContain('GMAIL_TOKEN_ENCRYPTION_KEY')
+
+    const shortCfg = validateEncryptionKeyConfig({ encryptionKey: 'too-short', fallbackKey: 'a'.repeat(40) })
+    expect(shortCfg.valid).toBe(false)
+    expect(JSON.stringify(shortCfg)).not.toContain('too-short')
+
+    const validCfg = validateEncryptionKeyConfig({ encryptionKey: 'k'.repeat(32), fallbackKey: '' })
+    expect(validCfg.valid).toBe(true)
+    expect(validCfg.dedicated_key_configured).toBe(true)
+
+    const ciphertext = encryptToken('secret-oauth-token', 'old-secret-key-at-least-32-chars!!')
+    expect(() => decryptToken(ciphertext, 'new-different-key-at-least-32-ch!!')).toThrow(/Reconnect Company Gmail/i)
+
+    // 2. Gmail status UI state helpers & Error-state Retry / Continue button enablement
+    const unavailable = getGmailStatusSummary({ status: 'Unavailable', _fetchError: '502 Bad Gateway' })
+    expect(unavailable.rawStatus).toBe('Unavailable')
+    expect(unavailable.isUnavailable).toBe(true)
+    expect(unavailable.badge).toBe('Unavailable')
+    expect(unavailable.sidebarAction).toBe('Retry Gmail status')
+
+    const pendingAuth = getGmailStatusSummary({ status: 'Not Connected', oauth_configured: true })
+    expect(pendingAuth.badge).toBe('Authorization Pending')
+    expect(pendingAuth.sidebarAction).toBe('Connect Company Gmail')
+
+    const notConfigured = getGmailStatusSummary({ status: 'Not Connected', oauth_configured: false })
+    expect(notConfigured.badge).toBe('Not Connected')
+    expect(notConfigured.sidebarAction).toBe('Review Gmail setup')
+
+    const syncingSummary = getGmailStatusSummary({ status: 'Syncing' })
+    expect(syncingSummary.badge).toBe('Syncing')
+
+    const connectedSummary = getGmailStatusSummary({ status: 'Connected', gmail_account_email: 'inbox@northstar.ca' })
+    expect(connectedSummary.badge).toBe('Connected')
+    expect(connectedSummary.sidebarMessage).toContain('inbox@northstar.ca')
+
+    expect(getGmailCallbackNotice({ gmail: 'connected' })).toEqual({
+      type: 'info',
+      text: 'Company Gmail connected in read-only mode.',
+    })
+    expect(getGmailCallbackNotice({ gmail: 'error', reason: 'oauth_denied' })?.type).toBe('error')
+
+    // Render panel in Error status with a failed run AND a completed resumable run -> Retry & Continue must NOT be disabled!
+    const errorHtml = renderToStaticMarkup(
+      React.createElement(GmailIntegrationPanel, {
+        gmailStatus: {
+          status: 'Error',
+          oauth_configured: true,
+          last_error: 'Temporary 503 during page 2',
+          sync_history: [
+            {
+              id: 'run-failed-1',
+              started_at: '2026-04-01T10:00:00Z',
+              date_from: '2026-01-01',
+              date_to: '2026-06-30',
+              status: 'failed',
+              messages_fetched: 20,
+              duplicates_skipped: 0,
+              clients_matched: 5,
+              bytes_stored: 1024,
+            },
+            {
+              id: 'run-more-1',
+              started_at: '2026-04-02T10:00:00Z',
+              date_from: '2026-01-01',
+              date_to: '2026-06-30',
+              status: 'completed',
+              next_page_token: 'page-2-token',
+              messages_fetched: 20,
+              duplicates_skipped: 0,
+              clients_matched: 6,
+              bytes_stored: 2048,
+            },
+          ],
+        },
+        notify: () => {},
+      })
+    )
+    expect(errorHtml).toContain('Temporary 503 during page 2')
+    expect(errorHtml).toContain('<button class="button button-secondary btn-xs">Retry</button>')
+    expect(errorHtml).toContain('<button class="button button-secondary btn-xs">Continue</button>')
+    expect(errorHtml).toContain('7 days')
+
+    // Render Unavailable state -> must NOT fall back to "Not Connected" or pending banner
+    const unavailHtml = renderToStaticMarkup(
+      React.createElement(GmailIntegrationPanel, {
+        gmailStatus: { status: 'Unavailable', _fetchError: 'Network error' },
+        notify: () => {},
+      })
+    )
+    expect(unavailHtml).toContain('Gmail status unavailable:')
+    expect(unavailHtml).toContain('Network error')
+    expect(unavailHtml).not.toContain('Google account authorization is pending.')
+
+    // 3. Multi-page bounded import + resumable Continue via /api/gmail/import/:id/retry + transient 429 recovery
+    const store = createPhase3Store()
+    await saveGmailOAuthTokens(store.db, {
+      userId: IDS.admin,
+      gmailAccountEmail: 'inbox@northstar.ca',
+      accessToken: 'tok-ok',
+      refreshToken: 'ref-ok',
+      expiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
+    })
+
+    let listAttempts = 0
+    const livePagedClient = await createLiveGmailClient(store.db, {
+      retryDelayMs: 1,
+      googleConfig: { clientId: 'cid', clientSecret: 'csec', redirectUri: 'https://x/cb' },
+      oauth2ClientFactory: () => ({ setCredentials: () => {}, on: () => {} }),
+      gmailFactory: () => ({
+        users: {
+          messages: {
+            list: async ({ pageToken }) => {
+              listAttempts += 1
+              if (listAttempts === 1) {
+                const rateErr = new Error('Rate limit exceeded')
+                rateErr.code = 429
+                throw rateErr
+              }
+              if (!pageToken) {
+                return { data: { messages: [{ id: 'gm-p1' }], nextPageToken: 'tok-p2' } }
+              }
+              return { data: { messages: [{ id: 'gm-p2' }], nextPageToken: null } }
+            },
+            get: async ({ id }) => ({
+              data: {
+                id,
+                threadId: `th-${id}`,
+                internalDate: String(Date.parse('2026-04-10T10:00:00Z')),
+                snippet: `Body ${id}`,
+                sizeEstimate: 120,
+                labelIds: ['INBOX'],
+                payload: {
+                  headers: [
+                    { name: 'From', value: 'sophie@maple.ca' },
+                    { name: 'To', value: 'inbox@northstar.ca' },
+                    { name: 'Subject', value: `Subject ${id}` },
+                  ],
+                  mimeType: 'text/plain',
+                  body: { data: Buffer.from(`Hello ${id}`, 'utf8').toString('base64url') },
+                },
+              },
+            }),
+          },
+        },
+      }),
+    })
+
+    const app = createApp({
+      getDb: () => store.db,
+      getSystemDb: () => store.db,
+      getStorage: () => store.storage,
+      verifyToken: store.verifyToken,
+      supabaseConfigured: true,
+      oauthConfigured: true,
+      emailQuotaBytes: 100000,
+      gmailClientFactory: async () => livePagedClient,
+      oauthExchange: async () => ({
+        email: 'inbox@northstar.ca',
+        access_token: 'tok-cb',
+        refresh_token: 'ref-cb',
+      }),
+    })
+
+    // First batch capped at 1 page -> stops cleanly with has_more: true, next_page_token: 'tok-p2', status back to 'Connected'
+    const batch1 = await request(app)
+      .post('/api/gmail/import')
+      .set('Authorization', 'Bearer emp1-token')
+      .send({ date_from: '2026-01-01', date_to: '2026-06-30', max_pages: 1 })
+    expect(batch1.status).toBe(201)
+    expect(listAttempts).toBe(2) // recovered from initial 429 retry!
+    expect(batch1.body.sync_run.status).toBe('completed')
+    expect(batch1.body.sync_run.has_more).toBe(true)
+    expect(batch1.body.sync_run.next_page_token).toBe('tok-p2')
+    expect(store.tables.gmail_connections[0].status).toBe('Connected')
+    expect(store.tables.emails).toHaveLength(1)
+
+    // Resume next batch via /api/gmail/import/:id/retry -> imports page 2 with zero duplicates
+    const batch2 = await request(app)
+      .post(`/api/gmail/import/${batch1.body.sync_run.id}/retry`)
+      .set('Authorization', 'Bearer emp1-token')
+    expect(batch2.status).toBe(201)
+    expect(batch2.body.sync_run.has_more).toBe(false)
+    expect(batch2.body.sync_run.next_page_token).toBeNull()
+    expect(store.tables.emails.map((e) => e.gmail_message_id).sort()).toEqual(['gm-p1', 'gm-p2'])
+
+    // 4. OAuth browser callback error redirects cleanly without leaking state/code/secrets
+    const errRedirect = await request(app)
+      .get('/api/gmail/oauth/callback?error=access_denied&state=sensitive-state-value')
+      .set('Accept', 'text/html')
+    expect(errRedirect.status).toBe(302)
+    expect(errRedirect.headers.location).toContain('/?gmail=error&gmail_reason=oauth_denied')
+    expect(errRedirect.headers.location).not.toContain('sensitive-state-value')
+
+    const badStateRedirect = await request(app)
+      .get('/api/gmail/oauth/callback?code=secret-auth-code&state=tampered.sig')
+      .set('Accept', 'text/html')
+    expect(badStateRedirect.status).toBe(302)
+    expect(badStateRedirect.headers.location).toContain('/?gmail=error&gmail_reason=oauth_state_invalid')
+    expect(badStateRedirect.headers.location).not.toContain('secret-auth-code')
   })
 })

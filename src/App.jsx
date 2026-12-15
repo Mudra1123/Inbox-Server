@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity, Archive, ArrowUpRight, BarChart3, Bell, BellRing, BriefcaseBusiness,
   CalendarDays, Check, ChevronDown, ChevronRight, CircleHelp, Inbox, LayoutDashboard,
@@ -7,6 +7,7 @@ import {
 import { isFrontendSupabaseConfigured, supabase } from './lib/supabase'
 import { api } from './lib/api'
 import { AuthGate } from './components/AuthGate'
+import { getGmailCallbackNotice, getGmailStatusSummary } from './components/GmailIntegrationPanel'
 import { DashboardView } from './components/DashboardView'
 import { ClientsPage } from './components/ClientViews'
 import { LeadsPage } from './components/LeadsView'
@@ -71,12 +72,35 @@ export default function App() {
   const [followUps, setFollowUps] = useState([])
   const [conversations, setConversations] = useState([])
   const [gmailStatus, setGmailStatus] = useState(null)
+  const [gmailCallbackNotice, setGmailCallbackNotice] = useState(null)
   const [loadingData, setLoadingData] = useState(false)
+  const lastVerifiedTokenRef = useRef(null)
+  const currentUserRef = useRef(null)
+  currentUserRef.current = currentUser
 
   const notify = useCallback((text) => {
     setNotice(text)
     window.setTimeout(() => setNotice(''), 3200)
   }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const gmailParam = params.get('gmail')
+    const gmailReason = params.get('gmail_reason')
+    const parsedNotice = getGmailCallbackNotice({ gmail: gmailParam, reason: gmailReason })
+    if (parsedNotice) {
+      setGmailCallbackNotice(parsedNotice)
+      notify(parsedNotice.text)
+    }
+    if (gmailParam || gmailReason) {
+      params.delete('gmail')
+      params.delete('gmail_reason')
+      const remaining = params.toString()
+      const cleanUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash || ''}`
+      window.history.replaceState({}, document.title, cleanUrl)
+    }
+  }, [notify])
 
   useEffect(() => {
     if (!isFrontendSupabaseConfigured || !supabase) {
@@ -90,30 +114,37 @@ export default function App() {
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession)
       if (!nextSession) {
+        lastVerifiedTokenRef.current = null
         setCurrentUser(null)
       }
     })
     return () => listener?.subscription?.unsubscribe()
   }, [])
 
+  const accessToken = session?.access_token || null
+
   const loadWorkspaceData = useCallback(async () => {
-    if (!session || verifyingLogin) return
+    if (!accessToken || verifyingLogin) return
     setLoadingData(true)
     try {
-      const check = await verifyOrClearWorkspaceSession({
-        fetchMe: () => api.me(),
-        supabaseClient: supabase,
-      })
-      if (!check.ok) {
-        setSession(null)
-        setCurrentUser(null)
-        setRejectedAuthError(check.error)
-        return
+      let verifiedUser = currentUserRef.current
+      if (lastVerifiedTokenRef.current !== accessToken || !verifiedUser) {
+        const check = await verifyOrClearWorkspaceSession({
+          fetchMe: () => api.me(),
+          supabaseClient: supabase,
+        })
+        if (!check.ok) {
+          lastVerifiedTokenRef.current = null
+          setSession(null)
+          setCurrentUser(null)
+          setRejectedAuthError(check.error)
+          return
+        }
+        verifiedUser = check.user
+        lastVerifiedTokenRef.current = accessToken
+        setRejectedAuthError('')
+        setCurrentUser(verifiedUser)
       }
-
-      setRejectedAuthError('')
-      const verifiedUser = check.user
-      setCurrentUser(verifiedUser)
 
       const [usersRes, dashRes, clientsRes, leadsRes, projectsRes, updatesRes, commsRes, fuRes, convsRes, gRes] =
         await Promise.all([
@@ -126,7 +157,10 @@ export default function App() {
           api.getCommunications(),
           api.getFollowUps(),
           api.getConversations(),
-          api.getGmailStatus().catch(() => null),
+          api.getGmailStatus().catch((statusErr) => ({
+            status: 'Unavailable',
+            _fetchError: statusErr?.message || 'Unable to verify Gmail connection status.',
+          })),
         ])
       setUsers(usersRes.users || [])
       setDashboardData(dashRes)
@@ -143,13 +177,13 @@ export default function App() {
     } finally {
       setLoadingData(false)
     }
-  }, [session, verifyingLogin, notify])
+  }, [accessToken, verifyingLogin, notify])
 
   useEffect(() => {
-    if (session && !verifyingLogin) {
+    if (accessToken && !verifyingLogin) {
       loadWorkspaceData()
     }
-  }, [session, verifyingLogin, loadWorkspaceData])
+  }, [accessToken, verifyingLogin, loadWorkspaceData])
 
   const openPage = (next) => {
     setPage(next)
@@ -159,6 +193,7 @@ export default function App() {
 
   const handleLogout = async () => {
     if (supabase) await supabase.auth.signOut()
+    lastVerifiedTokenRef.current = null
     setSession(null)
     setCurrentUser(null)
     setPage('Dashboard')
@@ -184,14 +219,17 @@ export default function App() {
       <AuthGate
         initialError={rejectedAuthError}
         onBeforeLogin={() => {
+          lastVerifiedTokenRef.current = null
           setRejectedAuthError('')
           setVerifyingLogin(true)
         }}
         onLoginRejected={() => {
+          lastVerifiedTokenRef.current = null
           setVerifyingLogin(false)
           setCurrentUser(null)
         }}
-        onAuthenticated={(_nextSession, verifiedUser) => {
+        onAuthenticated={(nextSession, verifiedUser) => {
+          if (nextSession?.access_token) lastVerifiedTokenRef.current = nextSession.access_token
           if (verifiedUser) setCurrentUser(verifiedUser)
           setRejectedAuthError('')
           setVerifyingLogin(false)
@@ -207,6 +245,7 @@ export default function App() {
 
   const overdueCount = followUps.filter((f) => f.status === 'Pending' && f.due_date < new Date().toISOString().slice(0, 10)).length
   const initials = currentUser?.avatar_initials || (currentUser?.full_name || 'U').slice(0, 2).toUpperCase()
+  const sidebarGmailSummary = getGmailStatusSummary(gmailStatus)
 
   return (
     <div className="app-shell">
@@ -252,9 +291,9 @@ export default function App() {
 
         <div className="sidebar-bottom">
           <div className="gmail-card">
-            <div className="gmail-status"><span className="status-dot" /> Gmail {gmailStatus?.status || 'Not Connected'}</div>
-            <p>{gmailStatus?.status === 'Connected' ? 'Read-only Gmail sync active.' : 'Google account authorization is pending.'}</p>
-            <button onClick={() => openPage('Settings')}>Phase 3 setup <ArrowUpRight size={13} /></button>
+            <div className="gmail-status"><span className="status-dot" /> {sidebarGmailSummary.sidebarTitle}</div>
+            <p>{sidebarGmailSummary.sidebarMessage}</p>
+            <button onClick={() => openPage('Settings')}>{sidebarGmailSummary.sidebarAction} <ArrowUpRight size={13} /></button>
           </div>
 
           <button className="help-link" onClick={handleLogout}>
@@ -325,6 +364,7 @@ export default function App() {
               data={dashboardData}
               user={currentUser}
               gmailStatus={gmailStatus}
+              gmailCallbackNotice={gmailCallbackNotice}
               loading={loadingData}
               onOpenPage={openPage}
               onNewProject={() => openPage('Projects')}
@@ -418,6 +458,7 @@ export default function App() {
               users={users}
               clients={clients}
               gmailStatus={gmailStatus}
+              gmailCallbackNotice={gmailCallbackNotice}
               onRefreshUsers={loadWorkspaceData}
               onRefreshGmail={loadWorkspaceData}
               notify={notify}

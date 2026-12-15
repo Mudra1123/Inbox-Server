@@ -1,13 +1,25 @@
 import crypto from 'node:crypto'
+import { google } from 'googleapis'
 import { DEFAULT_EMAIL_QUOTA_BYTES, env, isGoogleOAuthConfigured } from '../config/env.js'
 import { HttpError } from '../utils/errors.js'
 import { logActivity } from '../utils/activity.js'
-import { encryptToken } from '../utils/tokenCrypto.js'
+import { decryptToken, encryptToken, validateEncryptionKeyConfig } from '../utils/tokenCrypto.js'
 
 export const GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly'
 export const DEFAULT_HISTORICAL_FROM = '2026-01-01'
 export const DEFAULT_HISTORICAL_TO = '2026-06-30'
 export const DEFAULT_SYNC_LOCK_STALE_MINUTES = 30
+export const DEFAULT_IMPORT_PAGE_SIZE = 20
+export const DEFAULT_IMPORT_MAX_PAGES = 10
+export const DEFAULT_SERVERLESS_MAX_PAGES = 2
+export const DEFAULT_IMPORT_TIME_BUDGET_MS = 7000
+
+export function validateGmailEncryptionConfig() {
+  return validateEncryptionKeyConfig({
+    encryptionKey: env.gmailTokenEncryptionKey,
+    fallbackKey: env.supabaseServiceRoleKey,
+  })
+}
 
 function getSigningSecret(overrideSecret) {
   return (
@@ -19,27 +31,55 @@ function getSigningSecret(overrideSecret) {
   )
 }
 
-export function createOAuthStateManager({ signingSecret, ttlMs = 10 * 60 * 1000 } = {}) {
-  const activeNonces = new Map()
+export function createOAuthStateManager({
+  signingSecret,
+  ttlMs = 10 * 60 * 1000,
+  getDb,
+  requirePersistentStore = false,
+} = {}) {
+  const inMemoryNonces = new Map()
 
-  const pruneExpired = (now) => {
-    for (const [nonce, exp] of activeNonces.entries()) {
-      if (exp <= now) activeNonces.delete(nonce)
+  const pruneInMemoryExpired = (now) => {
+    for (const [nonce, exp] of inMemoryNonces.entries()) {
+      if (exp <= now) inMemoryNonces.delete(nonce)
     }
   }
 
   return {
-    issueState(userId) {
+    async issueState(userId, dbOverride) {
+      if (!userId) {
+        throw new HttpError(400, 'Authenticated user ID is required to initiate OAuth.')
+      }
       const now = Date.now()
-      pruneExpired(now)
+      const exp = now + ttlMs
       const nonce = crypto.randomBytes(16).toString('hex')
       const payload = {
         nonce,
         userId,
         iat: now,
-        exp: now + ttlMs,
+        exp,
       }
-      activeNonces.set(nonce, payload.exp)
+
+      const storeDb = dbOverride || (typeof getDb === 'function' ? getDb() : null)
+      if (storeDb) {
+        const { error } = await storeDb.from('gmail_oauth_states').insert({
+          nonce,
+          user_id: userId,
+          expires_at: new Date(exp).toISOString(),
+        })
+        if (error) {
+          throw new HttpError(
+            500,
+            'Failed to persist OAuth state token. Verify Migration 010 (gmail_oauth_states) is applied.'
+          )
+        }
+      } else if (requirePersistentStore) {
+        throw new HttpError(500, 'Persistent OAuth state database store is required.')
+      } else {
+        pruneInMemoryExpired(now)
+        inMemoryNonces.set(nonce, exp)
+      }
+
       const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
       const sig = crypto
         .createHmac('sha256', getSigningSecret(signingSecret))
@@ -48,7 +88,7 @@ export function createOAuthStateManager({ signingSecret, ttlMs = 10 * 60 * 1000 
       return `${encoded}.${sig}`
     },
 
-    verifyState(stateToken) {
+    async verifyState(stateToken, dbOverride) {
       if (!stateToken || typeof stateToken !== 'string' || !stateToken.includes('.')) {
         throw new HttpError(400, 'Invalid OAuth state parameter.')
       }
@@ -79,14 +119,34 @@ export function createOAuthStateManager({ signingSecret, ttlMs = 10 * 60 * 1000 
         throw new HttpError(400, 'Incomplete OAuth state payload.')
       }
       if (Date.now() > payload.exp) {
-        activeNonces.delete(payload.nonce)
+        inMemoryNonces.delete(payload.nonce)
         throw new HttpError(400, 'OAuth state has expired. Please restart Gmail connection.')
       }
-      if (!activeNonces.has(payload.nonce)) {
-        throw new HttpError(403, 'OAuth state has already been used or is unknown.')
+
+      const storeDb = dbOverride || (typeof getDb === 'function' ? getDb() : null)
+      if (storeDb) {
+        const { data: consumed, error } = await storeDb.rpc('consume_gmail_oauth_state', {
+          p_nonce: payload.nonce,
+          p_user_id: payload.userId,
+        })
+        if (error) {
+          throw new HttpError(
+            500,
+            'Failed to verify persistent OAuth state. Verify Migration 010 (consume_gmail_oauth_state) is applied.'
+          )
+        }
+        if (!consumed) {
+          throw new HttpError(403, 'OAuth state has already been used, expired, or is unknown.')
+        }
+      } else if (requirePersistentStore) {
+        throw new HttpError(500, 'Persistent OAuth state database store is required.')
+      } else {
+        if (!inMemoryNonces.has(payload.nonce)) {
+          throw new HttpError(403, 'OAuth state has already been used or is unknown.')
+        }
+        inMemoryNonces.delete(payload.nonce)
       }
 
-      activeNonces.delete(payload.nonce)
       return payload
     },
   }
@@ -464,6 +524,7 @@ export async function getGmailConnectionStatus(db, opts = {}) {
       default_from: DEFAULT_HISTORICAL_FROM,
       default_to: DEFAULT_HISTORICAL_TO,
     },
+    encryption: validateGmailEncryptionConfig(),
     storage,
     sync_history: syncHistory || [],
   }
@@ -821,6 +882,9 @@ export async function runHistoricalGmailImport({
   includeProjectDocs,
   retryOfId = null,
   initialPageToken = null,
+  pageSize = DEFAULT_IMPORT_PAGE_SIZE,
+  maxPages = process.env.VERCEL ? DEFAULT_SERVERLESS_MAX_PAGES : DEFAULT_IMPORT_MAX_PAGES,
+  timeBudgetMs = DEFAULT_IMPORT_TIME_BUDGET_MS,
 }) {
   if (!gmailClient) {
     // Still verify connection status cleanly before throwing 503
@@ -855,6 +919,7 @@ export async function runHistoricalGmailImport({
       date_from: dateFrom,
       date_to: dateTo,
       retry_of_id: retryOfId,
+      next_page_token: initialPageToken,
       started_at: new Date().toISOString(),
     })
     .select('*')
@@ -872,6 +937,10 @@ export async function runHistoricalGmailImport({
   let attachmentsStored = 0
   let bytesStored = 0
   let currentPageToken = initialPageToken
+  let pagesProcessed = 0
+  const batchStartMs = Date.now()
+  const effectiveMaxPages = Math.max(1, Number(maxPages || DEFAULT_IMPORT_MAX_PAGES))
+  const effectiveBudgetMs = Math.max(500, Number(timeBudgetMs || DEFAULT_IMPORT_TIME_BUDGET_MS))
 
   try {
     do {
@@ -879,6 +948,7 @@ export async function runHistoricalGmailImport({
         dateFrom,
         dateTo,
         pageToken: currentPageToken,
+        pageSize,
       })
 
       const messages = page?.messages || []
@@ -903,10 +973,33 @@ export async function runHistoricalGmailImport({
         }
       }
 
+      pagesProcessed += 1
       currentPageToken = page?.nextPageToken || null
+
+      // Save incremental checkpoint after every page so failures/retries never lose progress
+      await db
+        .from('email_sync_history')
+        .update({
+          messages_fetched: messagesFetched,
+          threads_processed: threadsProcessed,
+          clients_matched: clientsMatched,
+          duplicates_skipped: duplicatesSkipped,
+          attachments_stored: attachmentsStored,
+          bytes_stored: bytesStored,
+          next_page_token: currentPageToken,
+        })
+        .eq('id', syncRun.id)
+
+      if (
+        currentPageToken &&
+        (pagesProcessed >= effectiveMaxPages || Date.now() - batchStartMs >= effectiveBudgetMs)
+      ) {
+        break
+      }
     } while (currentPageToken)
 
     const completedAt = new Date().toISOString()
+    const hasMore = Boolean(currentPageToken)
     const { data: completedRun } = await db
       .from('email_sync_history')
       .update({
@@ -917,7 +1010,7 @@ export async function runHistoricalGmailImport({
         duplicates_skipped: duplicatesSkipped,
         attachments_stored: attachmentsStored,
         bytes_stored: bytesStored,
-        next_page_token: null,
+        next_page_token: currentPageToken || null,
         completed_at: completedAt,
       })
       .eq('id', syncRun.id)
@@ -929,7 +1022,10 @@ export async function runHistoricalGmailImport({
       .update({ status: 'Connected', last_synced_at: completedAt, last_error: null })
       .eq('id', conn.id)
 
-    return completedRun
+    return {
+      ...(completedRun || syncRun),
+      has_more: hasMore,
+    }
   } catch (err) {
     const errMsg = err?.message || 'Historical Gmail import failed'
     await db
@@ -954,5 +1050,418 @@ export async function runHistoricalGmailImport({
       .eq('id', conn.id)
 
     throw err
+  }
+}
+
+function getSafeGoogleErrorMessage(err, fallback) {
+  const apiErr = err?.response?.data
+  if (typeof apiErr?.error_description === 'string' && apiErr.error_description.trim()) {
+    return apiErr.error_description.trim()
+  }
+  if (typeof apiErr?.error === 'string' && apiErr.error.trim()) {
+    return apiErr.error.trim()
+  }
+  return err?.message || fallback
+}
+
+function createGoogleOAuth2Client({ clientId, clientSecret, redirectUri, oauth2ClientFactory } = {}) {
+  const effectiveId = (clientId || env.googleClientId || '').trim()
+  const effectiveSecret = (clientSecret || env.googleClientSecret || '').trim()
+  const effectiveRedirect = (redirectUri || env.googleRedirectUri || '').trim()
+
+  if (!effectiveId || !effectiveSecret || !effectiveRedirect) {
+    throw new HttpError(
+      400,
+      'Google OAuth credentials are incomplete. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI.'
+    )
+  }
+
+  if (oauth2ClientFactory) {
+    return oauth2ClientFactory({
+      clientId: effectiveId,
+      clientSecret: effectiveSecret,
+      redirectUri: effectiveRedirect,
+    })
+  }
+  return new google.auth.OAuth2(effectiveId, effectiveSecret, effectiveRedirect)
+}
+
+export function createGoogleOAuthExchange({
+  oauth2ClientFactory,
+  gmailFactory,
+  googleConfig,
+} = {}) {
+  return async function oauthExchange({ code, redirectUri }) {
+    if (!code) {
+      throw new HttpError(400, 'Missing Google authorization code.')
+    }
+
+    const oauth2Client = createGoogleOAuth2Client({
+      clientId: googleConfig?.clientId,
+      clientSecret: googleConfig?.clientSecret,
+      redirectUri: redirectUri || googleConfig?.redirectUri,
+      oauth2ClientFactory,
+    })
+
+    let tokens
+    try {
+      const tokenResp = await oauth2Client.getToken(String(code))
+      tokens = tokenResp?.tokens
+    } catch (err) {
+      throw new HttpError(
+        400,
+        `Google OAuth token exchange failed: ${getSafeGoogleErrorMessage(err, 'Invalid or expired authorization code.')}`
+      )
+    }
+
+    if (!tokens?.access_token) {
+      throw new HttpError(502, 'Google OAuth response did not include an access token.')
+    }
+
+    oauth2Client.setCredentials(tokens)
+
+    let profileEmail = null
+    try {
+      const gmail = gmailFactory
+        ? gmailFactory(oauth2Client)
+        : google.gmail({ version: 'v1', auth: oauth2Client })
+      const profileResp = await gmail.users.getProfile({ userId: 'me' })
+      profileEmail = profileResp?.data?.emailAddress || null
+    } catch {
+      // Fall back to configured GMAIL_ACCOUNT_EMAIL if profile lookup fails
+      profileEmail = null
+    }
+
+    return {
+      email: profileEmail || env.gmailAccountEmail || null,
+      access_token: tokens.access_token,
+      refresh_token: tokens.refresh_token || null,
+      expires_at: tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null,
+    }
+  }
+}
+
+export function buildGmailDateQuery(dateFrom = DEFAULT_HISTORICAL_FROM, dateTo = DEFAULT_HISTORICAL_TO) {
+  const afterStr = String(dateFrom).replace(/-/g, '/')
+  const endDate = new Date(`${dateTo}T00:00:00.000Z`)
+  if (Number.isNaN(endDate.getTime())) {
+    throw new HttpError(400, 'Invalid date_to for Gmail historical query.')
+  }
+  endDate.setUTCDate(endDate.getUTCDate() + 1)
+  const beforeStr = endDate.toISOString().slice(0, 10).replace(/-/g, '/')
+  return `after:${afterStr} before:${beforeStr}`
+}
+
+export function parseEmailAddressList(headerValue) {
+  if (!headerValue) return []
+  const raw = String(headerValue)
+  const entries = []
+  let current = ''
+  let inQuotes = false
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      current += ch
+    } else if (ch === ',' && !inQuotes) {
+      if (current.trim()) entries.push(current.trim())
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  if (current.trim()) entries.push(current.trim())
+
+  return entries
+    .map((entry) => {
+      const bracketMatch = entry.match(/^(.*?)<([^<>@\s]+@[^<>@\s]+)>$/)
+      if (bracketMatch) {
+        const displayName = bracketMatch[1].trim().replace(/^["']|["']$/g, '') || null
+        const email = bracketMatch[2].trim().toLowerCase()
+        return { name: displayName, email }
+      }
+      const plainMatch = entry.match(/([^\s<>,"']+@[^\s<>,"']+)/)
+      if (!plainMatch) return null
+      return { name: null, email: plainMatch[1].trim().toLowerCase() }
+    })
+    .filter(Boolean)
+}
+
+function decodeBase64UrlToBuffer(data) {
+  if (!data) return Buffer.alloc(0)
+  return Buffer.from(String(data).replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+}
+
+function decodeBase64UrlToUtf8(data) {
+  return data ? decodeBase64UrlToBuffer(data).toString('utf8') : ''
+}
+
+export function extractGmailMimeContent(payload) {
+  const textParts = []
+  const htmlParts = []
+  const attachments = []
+
+  const walk = (part) => {
+    if (!part) return
+    const mimeType = String(part.mimeType || '').toLowerCase()
+    const fileName = part.filename ? String(part.filename).trim() : ''
+    const attachmentId = part.body?.attachmentId || null
+    const bodyData = part.body?.data || null
+
+    if (fileName || attachmentId) {
+      attachments.push({
+        gmail_attachment_id: attachmentId,
+        file_name: fileName || `attachment-${attachments.length + 1}`,
+        mime_type: mimeType || 'application/octet-stream',
+        size_bytes: Number(part.body?.size || 0),
+        inline_data: bodyData,
+      })
+    } else if (mimeType === 'text/plain' && bodyData) {
+      textParts.push(decodeBase64UrlToUtf8(bodyData))
+    } else if (mimeType === 'text/html' && bodyData) {
+      htmlParts.push(decodeBase64UrlToUtf8(bodyData))
+    }
+
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) walk(child)
+    }
+  }
+
+  walk(payload)
+  return {
+    bodyText: textParts.join('\n').trim(),
+    bodyHtml: htmlParts.join('\n').trim() || null,
+    attachments,
+  }
+}
+
+function isTransientGoogleError(err) {
+  const code = Number(err?.code || err?.status || err?.response?.status || 0)
+  return code === 429 || code === 500 || code === 502 || code === 503 || code === 504
+}
+
+async function callWithGmailRetry(fn, { maxRetries = 2, baseDelayMs = 250 } = {}) {
+  let attempt = 0
+  for (;;) {
+    try {
+      return await fn()
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientGoogleError(err)) {
+        throw err
+      }
+      const waitMs = baseDelayMs * (attempt + 1)
+      await new Promise((r) => setTimeout(r, waitMs))
+      attempt += 1
+    }
+  }
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length)
+  let nextIdx = 0
+  const runners = Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx
+      nextIdx += 1
+      results[idx] = await worker(items[idx], idx)
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
+export async function createLiveGmailClient(db, {
+  oauth2ClientFactory,
+  gmailFactory,
+  encryptionSecret,
+  googleConfig,
+  retryDelayMs = 250,
+} = {}) {
+  const { data: conn, error } = await db
+    .from('gmail_connections')
+    .select('id, gmail_account_email, status, encrypted_access_token, encrypted_refresh_token, token_expires_at')
+    .in('status', ['Connected', 'Syncing', 'Error'])
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (error) {
+    throw new HttpError(500, `Failed to load Gmail connection credentials: ${error.message}`)
+  }
+  if (!conn || !conn.encrypted_access_token) {
+    throw new HttpError(409, 'Company Gmail is not connected. Authorize Gmail before importing.')
+  }
+
+  const encSecret = encryptionSecret || env.gmailTokenEncryptionKey || env.supabaseServiceRoleKey
+  let accessToken
+  let refreshToken = null
+  try {
+    accessToken = decryptToken(conn.encrypted_access_token, encSecret)
+    refreshToken = conn.encrypted_refresh_token
+      ? decryptToken(conn.encrypted_refresh_token, encSecret)
+      : null
+  } catch (decErr) {
+    throw new HttpError(500, decErr?.message || 'Failed to decrypt stored Gmail OAuth tokens.')
+  }
+
+  const oauth2Client = createGoogleOAuth2Client({
+    clientId: googleConfig?.clientId,
+    clientSecret: googleConfig?.clientSecret,
+    redirectUri: googleConfig?.redirectUri,
+    oauth2ClientFactory,
+  })
+
+  const expiryMs = conn.token_expires_at ? new Date(conn.token_expires_at).getTime() : undefined
+  oauth2Client.setCredentials({
+    access_token: accessToken,
+    ...(refreshToken ? { refresh_token: refreshToken } : {}),
+    ...(expiryMs && !Number.isNaN(expiryMs) ? { expiry_date: expiryMs } : {}),
+  })
+
+  const persistRefreshedTokens = async (newTokens) => {
+    if (!newTokens?.access_token && !newTokens?.refresh_token) return
+    const patch = {}
+    if (newTokens.access_token) {
+      patch.encrypted_access_token = encryptToken(newTokens.access_token, encSecret)
+    }
+    if (newTokens.refresh_token) {
+      patch.encrypted_refresh_token = encryptToken(newTokens.refresh_token, encSecret)
+    }
+    if (newTokens.expiry_date) {
+      patch.token_expires_at = new Date(newTokens.expiry_date).toISOString()
+    }
+    await db.from('gmail_connections').update(patch).eq('id', conn.id)
+  }
+
+  if (typeof oauth2Client.on === 'function') {
+    oauth2Client.on('tokens', (newTokens) => {
+      persistRefreshedTokens(newTokens).catch((persistErr) => {
+        console.error('[gmail] Failed to persist refreshed OAuth token:', persistErr?.message || persistErr)
+      })
+    })
+  }
+
+  // Proactively refresh expiring tokens when refresh_token is stored
+  if (refreshToken && (!expiryMs || expiryMs <= Date.now() + 60 * 1000)) {
+    try {
+      const refreshed = await oauth2Client.refreshAccessToken()
+      if (refreshed?.credentials) {
+        oauth2Client.setCredentials(refreshed.credentials)
+        await persistRefreshedTokens(refreshed.credentials)
+      }
+    } catch (refreshErr) {
+      throw new HttpError(
+        401,
+        `Gmail OAuth token expired and refresh failed: ${getSafeGoogleErrorMessage(refreshErr, 'Please reconnect Gmail.')}`
+      )
+    }
+  }
+
+  const gmail = gmailFactory
+    ? gmailFactory(oauth2Client)
+    : google.gmail({ version: 'v1', auth: oauth2Client })
+
+  // Strictly read-only Gmail client (no send, reply, forward, or delete methods)
+  return {
+    async listHistoricalMessages({
+      dateFrom = DEFAULT_HISTORICAL_FROM,
+      dateTo = DEFAULT_HISTORICAL_TO,
+      pageToken = null,
+      pageSize = DEFAULT_IMPORT_PAGE_SIZE,
+    } = {}) {
+      const q = buildGmailDateQuery(dateFrom, dateTo)
+      const effectivePageSize = Math.min(50, Math.max(1, Number(pageSize || DEFAULT_IMPORT_PAGE_SIZE)))
+      const listResp = await callWithGmailRetry(
+        () =>
+          gmail.users.messages.list({
+            userId: 'me',
+            q,
+            pageToken: pageToken || undefined,
+            maxResults: effectivePageSize,
+            includeSpamTrash: false,
+          }),
+        { baseDelayMs: retryDelayMs }
+      )
+
+      const stubs = listResp?.data?.messages || []
+      const hydrated = await mapWithConcurrency(stubs, 5, async (stub) => {
+        const msgResp = await callWithGmailRetry(
+          () =>
+            gmail.users.messages.get({
+              userId: 'me',
+              id: stub.id,
+              format: 'full',
+            }),
+          { baseDelayMs: retryDelayMs }
+        )
+        const msgData = msgResp?.data
+        if (!msgData?.id) return null
+
+        const headers = msgData.payload?.headers || []
+        const getHeader = (name) => {
+          const h = headers.find((item) => String(item.name || '').toLowerCase() === name.toLowerCase())
+          return h?.value || ''
+        }
+
+        const fromParsed = parseEmailAddressList(getHeader('From'))[0] || { name: null, email: '' }
+        const toEmails = parseEmailAddressList(getHeader('To')).map((p) => p.email)
+        const ccEmails = parseEmailAddressList(getHeader('Cc')).map((p) => p.email)
+        const bccEmails = parseEmailAddressList(getHeader('Bcc')).map((p) => p.email)
+        const labelIds = msgData.labelIds || []
+
+        const { bodyText, bodyHtml, attachments } = extractGmailMimeContent(msgData.payload)
+        const normalizedText = bodyText || msgData.snippet || ''
+        const sentAt = msgData.internalDate
+          ? new Date(Number(msgData.internalDate)).toISOString()
+          : (getHeader('Date') ? new Date(getHeader('Date')).toISOString() : new Date().toISOString())
+
+        return {
+          gmail_message_id: msgData.id,
+          gmail_thread_id: msgData.threadId || msgData.id,
+          from_name: fromParsed.name,
+          from_email: fromParsed.email,
+          to_emails: toEmails,
+          cc_emails: ccEmails,
+          bcc_emails: bccEmails,
+          subject: getHeader('Subject') || '(No subject)',
+          snippet: msgData.snippet || '',
+          body_text: normalizedText,
+          body_html: bodyHtml,
+          raw_size_bytes: Number(msgData.sizeEstimate || Buffer.byteLength(normalizedText, 'utf8')),
+          is_unread: labelIds.includes('UNREAD'),
+          is_starred: labelIds.includes('STARRED'),
+          folder: labelIds.includes('SENT') ? 'Sent' : 'Inbox',
+          sent_at: sentAt,
+          attachments: attachments.map((att) => ({
+            gmail_attachment_id: att.gmail_attachment_id,
+            file_name: att.file_name,
+            mime_type: att.mime_type,
+            size_bytes: att.size_bytes,
+            loadBuffer: async () => {
+              if (att.inline_data) {
+                return decodeBase64UrlToBuffer(att.inline_data)
+              }
+              if (!att.gmail_attachment_id) return Buffer.alloc(0)
+              const attResp = await callWithGmailRetry(
+                () =>
+                  gmail.users.messages.attachments.get({
+                    userId: 'me',
+                    messageId: msgData.id,
+                    id: att.gmail_attachment_id,
+                  }),
+                { baseDelayMs: retryDelayMs }
+              )
+              return decodeBase64UrlToBuffer(attResp?.data?.data)
+            },
+          })),
+        }
+      })
+
+      return {
+        messages: hydrated.filter(Boolean),
+        nextPageToken: listResp?.data?.nextPageToken || null,
+      }
+    },
   }
 }

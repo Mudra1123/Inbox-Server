@@ -47,6 +47,16 @@ Phase 2 transforms the Phase 1 Northstar frontend into a full-stack **Company In
 - Tracks `emails.raw_size_bytes` + `email_attachments.size_bytes` + in-flight PostgreSQL `email_storage_reservations`.
 - Project documents (`project_documents` / `project-documents` bucket) are excluded unless `GMAIL_INCLUDE_PROJECT_DOCS_IN_QUOTA=true`.
 
+## Gmail OAuth Security & Operational Notes
+
+1. **AES-256-GCM Token Encryption (`GMAIL_TOKEN_ENCRYPTION_KEY`):**
+   - Set a dedicated `32+` character server-side secret for `GMAIL_TOKEN_ENCRYPTION_KEY` (never prefix with `VITE_`).
+   - If `GMAIL_TOKEN_ENCRYPTION_KEY` is omitted, encryption falls back to `SUPABASE_SERVICE_ROLE_KEY`. Do **not** change an active encryption key without first disconnecting Gmail (or running a server-side token re-encryption migration), or stored encrypted tokens cannot be decrypted.
+2. **External Testing Mode 7-Day Refresh Token Expiry:**
+   - While the Google Cloud OAuth consent screen remains in **External / Testing** status (with test users), Google expires OAuth refresh tokens after **7 days**. Users will need to re-authorize **Connect Company Gmail** weekly until the Google app is either **Published** (with verification) or moved to a Google Workspace **Internal** app.
+3. **Resumable Bounded Imports on Vercel:**
+   - Historical imports (`Jan 1 – Jun 30, 2026`) run in bounded batches (saving `next_page_token` after every page) to fit within serverless execution limits while preserving duplicate prevention and atomic 5 GB quota enforcement. Click **Continue** in sync history to fetch remaining pages, or **Retry** if a run failed.
+
 ## Verification & Testing
 
 - Run the automated API & RBAC test suite:

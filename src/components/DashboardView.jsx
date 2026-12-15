@@ -13,7 +13,7 @@ const dateLabel = (value, options = { month: 'short', day: 'numeric' }) => {
   return new Intl.DateTimeFormat('en-CA', options).format(new Date(value))
 }
 
-export function DashboardView({ data, user, gmailStatus, loading, onOpenPage, onNewProject, onCompleteFollowUp, onRefreshGmail, notify }) {
+export function DashboardView({ data, user, gmailStatus, gmailCallbackNotice, loading, onOpenPage, onNewProject, onCompleteFollowUp, onRefreshGmail, notify }) {
   const k = data?.kpis || {}
   const charts = data?.charts || {}
   const lists = data?.lists || {}
@@ -74,6 +74,7 @@ export function DashboardView({ data, user, gmailStatus, loading, onOpenPage, on
 
           <GmailIntegrationPanel
             gmailStatus={gmailStatus}
+            callbackNotice={gmailCallbackNotice}
             onRefresh={onRefreshGmail}
             notify={notify}
           />

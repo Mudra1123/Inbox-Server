@@ -151,6 +151,7 @@ export const api = {
   disconnectGmail: () => request('/gmail/disconnect', { method: 'POST' }),
   startHistoricalGmailImport: (data) => request('/gmail/import', { method: 'POST', body: data }),
   retryGmailImport: (id) => request(`/gmail/import/${id}/retry`, { method: 'POST' }),
+  resetGmailSyncLock: () => request('/gmail/sync/reset', { method: 'POST' }),
 
   getDashboardReport: () => request('/reports/dashboard'),
   getMonthlyReport: (params = {}) => {

@@ -4,7 +4,7 @@ import {
   Link2, Mail, Paperclip, Plus, Send, ShieldCheck, Star, Tag, Trash2, UserPlus, X,
 } from 'lucide-react'
 import { api } from '../lib/api'
-import { GmailIntegrationPanel } from './GmailIntegrationPanel'
+import { GmailIntegrationPanel, getGmailStatusSummary } from './GmailIntegrationPanel'
 
 const dateLabel = (value) => {
   if (!value) return '—'
@@ -67,7 +67,8 @@ export function InboxPage({ clients = [], projects = [], currentUser, gmailStatu
   }, [folder, clientFilter, query, page])
 
   const listed = data.emails || []
-  const connStatus = gmailStatus?.status || 'Not Connected'
+  const gmailSummary = getGmailStatusSummary(gmailStatus)
+  const connStatus = gmailSummary.badge
 
   return (
     <>
@@ -83,7 +84,7 @@ export function InboxPage({ clients = [], projects = [], currentUser, gmailStatu
             {clients.map((c) => <option key={c.id} value={c.id}>{c.company_name}</option>)}
           </select>
           <button className="button button-primary" onClick={onOpenSettings}>
-            <Link2 size={15} /> {connStatus === 'Connected' ? 'Gmail Connected' : 'Connect Company Gmail'}
+            <Link2 size={15} /> {gmailSummary.sidebarAction}
           </button>
         </div>
       </div>
@@ -104,7 +105,7 @@ export function InboxPage({ clients = [], projects = [], currentUser, gmailStatu
           ))}
           <div className="folder-note">
             <span className="folder-note-dot" />
-            Gmail {connStatus}
+            {gmailSummary.sidebarTitle}
             <small>Read-only mode</small>
           </div>
         </aside>
@@ -139,9 +140,9 @@ export function InboxPage({ clients = [], projects = [], currentUser, gmailStatu
                 <Mail size={24} />
                 <strong>{folder === 'Unmatched' ? 'No unmatched emails' : 'No synced Gmail messages yet'}</strong>
                 <span>
-                  {connStatus === 'Not Connected'
-                    ? 'Google account authorization is pending. Once your mentor/administrator connects the official Gmail account, Jan–Jun 2026 and ongoing emails will sync here.'
-                    : 'No messages matched the current folder or search filter.'}
+                  {gmailSummary.isConnected
+                    ? 'No messages matched the current folder or search filter.'
+                    : gmailSummary.sidebarMessage}
                 </span>
               </div>
             )}
@@ -523,7 +524,7 @@ function ConversationDrawer({ conversationId, projects, onClose, onLinked, notif
   )
 }
 
-export function SettingsPage({ currentUser, users, gmailStatus, onRefreshUsers, onRefreshGmail, notify }) {
+export function SettingsPage({ currentUser, users, gmailStatus, gmailCallbackNotice, onRefreshUsers, onRefreshGmail, notify }) {
   const visibleTabs = ['General', 'Email integration', 'Team & access', 'Security']
   const [tab, setTab] = useState('General')
   const [syncHistory, setSyncHistory] = useState([])
@@ -597,7 +598,7 @@ export function SettingsPage({ currentUser, users, gmailStatus, onRefreshUsers, 
             >
               {item}
               {item === 'Email integration' && (
-                <span className="settings-disconnected">{gmailStatus?.status || 'Pending'}</span>
+                <span className="settings-disconnected">{getGmailStatusSummary(gmailStatus).badge}</span>
               )}
             </button>
           ))}
@@ -619,7 +620,12 @@ export function SettingsPage({ currentUser, users, gmailStatus, onRefreshUsers, 
 
           {tab === 'Email integration' && (
             <>
-              <GmailIntegrationPanel gmailStatus={gmailStatus} onRefresh={onRefreshGmail} notify={notify} />
+              <GmailIntegrationPanel
+                gmailStatus={gmailStatus}
+                callbackNotice={gmailCallbackNotice}
+                onRefresh={onRefreshGmail}
+                notify={notify}
+              />
 
               <div className="settings-divider" />
               <h3>Test client-email matching</h3>

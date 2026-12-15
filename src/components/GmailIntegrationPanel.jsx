@@ -14,18 +14,125 @@ function formatBytes(bytes) {
 
 const statusToneMap = {
   'Not Connected': 'status-waiting',
+  'Authorization Pending': 'status-waiting',
   Connected: 'status-complete',
   Syncing: 'status-progress',
   Error: 'status-hold',
+  Unavailable: 'status-hold',
 }
 
-export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
+const CALLBACK_REASON_MESSAGES = {
+  oauth_denied: 'Google authorization was cancelled or denied.',
+  oauth_missing_code: 'Google OAuth callback did not include an authorization code.',
+  oauth_expired: 'The authorization session expired. Click Connect Company Gmail to try again.',
+  oauth_state_invalid: 'OAuth security verification failed or was already used. Please restart the connection.',
+  oauth_user_rejected: 'Your workspace account must remain active to complete Gmail authorization.',
+  oauth_not_configured: 'Google OAuth credentials are not configured on the server yet.',
+  oauth_exchange_failed: 'Could not complete token exchange with Google. Please try connecting again.',
+}
+
+export function getGmailCallbackNotice({ gmail, reason } = {}) {
+  if (gmail === 'connected') {
+    return { type: 'info', text: 'Company Gmail connected in read-only mode.' }
+  }
+  if (gmail === 'error') {
+    return {
+      type: 'error',
+      text: CALLBACK_REASON_MESSAGES[reason] || 'Gmail authorization could not be completed. Please try again.',
+    }
+  }
+  return null
+}
+
+export function getGmailStatusSummary(gmailStatus) {
+  if (!gmailStatus || gmailStatus.status === 'Unavailable' || gmailStatus._fetchError) {
+    return {
+      rawStatus: 'Unavailable',
+      badge: 'Unavailable',
+      sidebarTitle: 'Gmail Status Unavailable',
+      sidebarMessage: gmailStatus?._fetchError || 'Unable to verify Gmail connection status with API.',
+      sidebarAction: 'Retry Gmail status',
+      tone: statusToneMap.Unavailable,
+      isConnected: false,
+      isUnavailable: true,
+    }
+  }
+
+  const rawStatus = gmailStatus.status || 'Not Connected'
+  if (rawStatus === 'Connected') {
+    return {
+      rawStatus,
+      badge: 'Connected',
+      sidebarTitle: 'Gmail Connected',
+      sidebarMessage: gmailStatus.gmail_account_email
+        ? `Read-only sync active (${gmailStatus.gmail_account_email}).`
+        : 'Read-only Gmail sync active.',
+      sidebarAction: 'Manage Gmail sync',
+      tone: statusToneMap.Connected,
+      isConnected: true,
+      isUnavailable: false,
+    }
+  }
+
+  if (rawStatus === 'Syncing') {
+    return {
+      rawStatus,
+      badge: 'Syncing',
+      sidebarTitle: 'Gmail Syncing',
+      sidebarMessage: 'Historical email import is currently running.',
+      sidebarAction: 'View import progress',
+      tone: statusToneMap.Syncing,
+      isConnected: true,
+      isUnavailable: false,
+    }
+  }
+
+  if (rawStatus === 'Error') {
+    return {
+      rawStatus,
+      badge: 'Error',
+      sidebarTitle: 'Gmail Connection Error',
+      sidebarMessage: gmailStatus.last_error || 'A Gmail sync error occurred. Open Settings to retry.',
+      sidebarAction: 'Review error & retry',
+      tone: statusToneMap.Error,
+      isConnected: false,
+      isUnavailable: false,
+    }
+  }
+
+  if (gmailStatus.oauth_configured) {
+    return {
+      rawStatus: 'Not Connected',
+      badge: 'Authorization Pending',
+      sidebarTitle: 'Gmail Authorization Pending',
+      sidebarMessage: 'Google OAuth is configured. Ready to authorize the company Gmail account.',
+      sidebarAction: 'Connect Company Gmail',
+      tone: statusToneMap['Authorization Pending'],
+      isConnected: false,
+      isUnavailable: false,
+    }
+  }
+
+  return {
+    rawStatus: 'Not Connected',
+    badge: 'Not Connected',
+    sidebarTitle: 'Gmail Not Connected',
+    sidebarMessage: 'Google OAuth credentials are not configured on the server yet.',
+    sidebarAction: 'Review Gmail setup',
+    tone: statusToneMap['Not Connected'],
+    isConnected: false,
+    isUnavailable: false,
+  }
+}
+
+export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, notify }) {
   const [dateFrom, setDateFrom] = useState(gmailStatus?.historical_range?.default_from || '2026-01-01')
   const [dateTo, setDateTo] = useState(gmailStatus?.historical_range?.default_to || '2026-06-30')
   const [busy, setBusy] = useState(false)
   const [setupMessage, setSetupMessage] = useState('')
 
-  const status = gmailStatus?.status || 'Not Connected'
+  const summary = getGmailStatusSummary(gmailStatus)
+  const status = summary.rawStatus
   const storage = gmailStatus?.storage || {
     quota_bytes: 5 * 1024 * 1024 * 1024,
     used_bytes: 0,
@@ -71,10 +178,13 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
     setBusy(true)
     try {
       const res = await api.startHistoricalGmailImport({ date_from: dateFrom, date_to: dateTo })
-      notify(`Import complete: ${res.sync_run?.messages_fetched ?? 0} messages checked`)
+      const imported = (res.sync_run?.messages_fetched ?? 0) - (res.sync_run?.duplicates_skipped ?? 0)
+      const moreNote = res.sync_run?.has_more ? ' More pages remaining — click Continue to fetch the next batch.' : ''
+      notify(`Batch complete: ${imported} new emails imported.${moreNote}`)
       if (onRefresh) await onRefresh()
     } catch (err) {
       notify(err.message)
+      if (onRefresh) await onRefresh()
     } finally {
       setBusy(false)
     }
@@ -83,8 +193,23 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
   const handleRetry = async (syncId) => {
     setBusy(true)
     try {
-      await api.retryGmailImport(syncId)
-      notify('Historical import retry finished')
+      const res = await api.retryGmailImport(syncId)
+      const moreNote = res.sync_run?.has_more ? ' More pages remaining — click Continue for the next batch.' : ''
+      notify(`Import batch finished.${moreNote}`)
+      if (onRefresh) await onRefresh()
+    } catch (err) {
+      notify(err.message)
+      if (onRefresh) await onRefresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleResetLock = async () => {
+    setBusy(true)
+    try {
+      const res = await api.resetGmailSyncLock()
+      notify(res.reset ? 'Gmail sync status reset to Connected' : 'No stalled sync lock needed resetting')
       if (onRefresh) await onRefresh()
     } catch (err) {
       notify(err.message)
@@ -97,16 +222,21 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
     <section className="panel gmail-admin-panel">
       <div className="panel-heading gmail-admin-header">
         <div>
-          <div className="eyebrow">PHASE 3 · ADMINISTRATOR GMAIL INTEGRATION</div>
+          <div className="eyebrow">COMPANY GMAIL INTEGRATION · READ-ONLY ARCHIVE</div>
           <h2>Company Gmail Connection & 5 GB Email Archive</h2>
           <p>
             Read-only integration (<code>gmail.readonly</code>). Send, reply, forward, and delete actions remain disabled.
           </p>
         </div>
         <div className="gmail-admin-actions">
-          <span className={`status-pill ${statusToneMap[status] || 'status-waiting'}`}>
-            <i />{status}
+          <span className={`status-pill ${summary.tone}`}>
+            <i />{summary.badge}
           </span>
+          {summary.isUnavailable && onRefresh && (
+            <button className="button button-secondary" disabled={busy} onClick={onRefresh}>
+              <RefreshCw size={14} /> Refresh Status
+            </button>
+          )}
           {status === 'Connected' ? (
             <button className="button button-secondary" disabled={busy} onClick={handleDisconnect}>
               <Unlink size={14} /> Disconnect
@@ -119,22 +249,69 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
         </div>
       </div>
 
+      {callbackNotice && (
+        <div
+          className={callbackNotice.type === 'error' ? 'overdue-callout' : 'demo-note inline-note'}
+          style={{ marginBottom: 10 }}
+        >
+          {callbackNotice.type === 'error' ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
+          <span>{callbackNotice.text}</span>
+        </div>
+      )}
+
+      {summary.isUnavailable && (
+        <div className="overdue-callout">
+          <AlertTriangle size={15} />
+          <strong>Gmail status unavailable:</strong> {summary.sidebarMessage}
+        </div>
+      )}
+
       {status === 'Not Connected' && (
         <div className="gmail-pending-banner">
           <Clock3 size={16} />
           <div>
-            <strong>Google account authorization is pending.</strong>
+            <strong>
+              {gmailStatus?.oauth_configured
+                ? 'Google account authorization is pending.'
+                : 'Google OAuth configuration is incomplete.'}
+            </strong>
             <span>
-              {' '}No company Gmail account is connected yet. Once your mentor/administrator adds Google OAuth credentials to <code>.env</code> and clicks <strong>Connect Company Gmail</strong>, historical emails (Jan 1 – Jun 30, 2026) can be imported safely.
+              {gmailStatus?.oauth_configured
+                ? ' OAuth credentials are ready on the server. Click Connect Company Gmail to authorize read-only access and import Jan 1 – Jun 30, 2026 emails.'
+                : ' Configure GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI on the server before connecting Gmail.'}
             </span>
           </div>
         </div>
       )}
 
-      {status === 'Error' && gmailStatus?.last_error && (
-        <div className="overdue-callout">
-          <AlertTriangle size={15} />
-          <strong>Gmail sync error:</strong> {gmailStatus.last_error}
+      {status === 'Syncing' && (
+        <div className="gmail-pending-banner">
+          <RefreshCw size={16} />
+          <div style={{ flex: 1 }}>
+            <strong>Gmail import in progress.</strong>
+            <span> Fetching historical emails and attachments within the 5 GB storage quota.</span>
+          </div>
+          <button className="button button-secondary btn-xs" disabled={busy} onClick={handleResetLock}>
+            Reset stalled lock
+          </button>
+        </div>
+      )}
+
+      {status === 'Error' && (
+        <div className="overdue-callout" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <span>
+            <AlertTriangle size={15} />{' '}
+            <strong>Gmail sync error:</strong> {gmailStatus?.last_error || 'Previous sync encountered an error. You can retry the failed run below.'}
+          </span>
+          <button className="button button-secondary btn-xs" disabled={busy} onClick={handleResetLock}>
+            Reset status
+          </button>
+        </div>
+      )}
+
+      {gmailStatus?.encryption?.warning && (
+        <div className="demo-note inline-note" style={{ marginTop: 10 }}>
+          <ShieldCheck size={14} /> {gmailStatus.encryption.warning}
         </div>
       )}
 
@@ -180,7 +357,7 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
               <strong>Historical Email Import (Jan – Jun 2026)</strong>
               <span>
                 {gmailStatus?.gmail_account_email
-                  ? `Target account: ${gmailStatus.gmail_account_email}`
+                  ? `Connected / target account: ${gmailStatus.gmail_account_email}`
                   : 'Authorized account email will appear after connection'}
               </span>
             </div>
@@ -204,7 +381,7 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
             </button>
           </div>
           <small className="muted-empty" style={{ display: 'block', marginTop: 8 }}>
-            Deduplicates by Gmail Message ID & Thread ID and pauses automatically if the 5 GB quota is reached.
+            Imports run in safe resumable batches, deduplicate by Gmail Message & Thread ID, and pause at the 5 GB quota. In Google External Testing mode, refresh tokens expire after 7 days until the app is published or moved to Internal Workspace.
           </small>
         </div>
       </div>
@@ -224,28 +401,37 @@ export function GmailIntegrationPanel({ gmailStatus, onRefresh, notify }) {
               </tr>
             </thead>
             <tbody>
-              {syncHistory.slice(0, 5).map((run) => (
-                <tr key={run.id}>
-                  <td>{new Date(run.started_at).toLocaleString('en-CA')}</td>
-                  <td>{run.date_from || '—'} → {run.date_to || '—'}</td>
-                  <td>
-                    <span className={`status-pill ${run.status === 'completed' ? 'status-complete' : run.status === 'failed' ? 'status-hold' : 'status-progress'}`}>
-                      {run.status === 'completed' && <CheckCircle2 size={11} />}
-                      {run.status}
-                    </span>
-                  </td>
-                  <td>{run.messages_fetched} ({run.duplicates_skipped || 0} dupes)</td>
-                  <td>{run.clients_matched}</td>
-                  <td>{formatBytes(run.bytes_stored)}</td>
-                  <td>
-                    {run.status === 'failed' ? (
-                      <button className="button button-secondary btn-xs" disabled={busy || status !== 'Connected'} onClick={() => handleRetry(run.id)}>
-                        Retry
-                      </button>
-                    ) : '—'}
-                  </td>
-                </tr>
-              ))}
+              {syncHistory.slice(0, 5).map((run) => {
+                const isFailed = run.status === 'failed'
+                const hasMorePages = run.status === 'completed' && Boolean(run.next_page_token)
+                const canResumeOrRetry = !busy && (status === 'Connected' || status === 'Error')
+                return (
+                  <tr key={run.id}>
+                    <td>{new Date(run.started_at).toLocaleString('en-CA')}</td>
+                    <td>{run.date_from || '—'} → {run.date_to || '—'}</td>
+                    <td>
+                      <span className={`status-pill ${run.status === 'completed' ? 'status-complete' : isFailed ? 'status-hold' : 'status-progress'}`}>
+                        {run.status === 'completed' && <CheckCircle2 size={11} />}
+                        {hasMorePages ? 'more pages' : run.status}
+                      </span>
+                    </td>
+                    <td>{run.messages_fetched} ({run.duplicates_skipped || 0} dupes)</td>
+                    <td>{run.clients_matched}</td>
+                    <td>{formatBytes(run.bytes_stored)}</td>
+                    <td>
+                      {(isFailed || hasMorePages) ? (
+                        <button
+                          className="button button-secondary btn-xs"
+                          disabled={!canResumeOrRetry}
+                          onClick={() => handleRetry(run.id)}
+                        >
+                          {isFailed ? 'Retry' : 'Continue'}
+                        </button>
+                      ) : '—'}
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>
