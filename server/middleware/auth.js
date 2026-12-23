@@ -121,6 +121,26 @@ export function createAuthMiddleware({ getDb, getAuthDb, verifyToken, getAdminCl
         return next(new HttpError(403, 'Your account is pending activation or has been deactivated.'))
       }
 
+      if (profile.must_change_password === true) {
+        const reqPath = `${req.baseUrl || ''}${req.path || ''}`
+        const allowedPendingSetupPaths = new Set([
+          '/api/auth/me',
+          '/api/auth/change-password',
+          '/api/auth/complete-setup',
+          '/auth/me',
+          '/auth/change-password',
+          '/auth/complete-setup',
+          '/me',
+        ])
+        if (!allowedPendingSetupPaths.has(reqPath)) {
+          return next(
+            new HttpError(403, 'First-login password setup is required before accessing workspace resources.', {
+              code: 'PASSWORD_CHANGE_REQUIRED',
+            })
+          )
+        }
+      }
+
       req.user = profile
       req.accessToken = token
       return next()
@@ -129,5 +149,15 @@ export function createAuthMiddleware({ getDb, getAuthDb, verifyToken, getAdminCl
     }
   }
 
-  return { requireAuth }
+  const requireAdmin = (req, res, next) => {
+    if (!req.user || !req.user.is_active) {
+      return next(new HttpError(401, 'Authentication required.'))
+    }
+    if (req.user.role !== 'admin') {
+      return next(new HttpError(403, 'Administrator access required.'))
+    }
+    return next()
+  }
+
+  return { requireAuth, requireAdmin }
 }

@@ -22,6 +22,12 @@ export const env = {
   gmailStorageQuotaBytes: Number(process.env.GMAIL_STORAGE_QUOTA_BYTES || DEFAULT_EMAIL_QUOTA_BYTES),
   gmailIncludeProjectDocsInQuota: String(process.env.GMAIL_INCLUDE_PROJECT_DOCS_IN_QUOTA || 'false').toLowerCase() === 'true',
   gmailTokenEncryptionKey: (process.env.GMAIL_TOKEN_ENCRYPTION_KEY || '').trim(),
+
+  // Stage 1: Provisioning & Auth Preparation (External email sending remains disabled until approved)
+  externalEmailSendingEnabled: String(process.env.EXTERNAL_EMAIL_SENDING_ENABLED || 'false').toLowerCase() === 'true',
+  portalPublicUrl: (process.env.PORTAL_PUBLIC_URL || 'http://localhost:5173').trim(),
+  authSetupTokenTtlHours: Math.max(1, Number(process.env.AUTH_SETUP_TOKEN_TTL_HOURS || 24)),
+  trustProxyHops: Number(process.env.TRUST_PROXY_HOPS || (process.env.VERCEL ? 1 : 0)),
 }
 
 export function isSupabaseConfigured() {

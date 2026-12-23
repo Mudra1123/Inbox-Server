@@ -426,15 +426,25 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     const mapleAtt = store.tables.email_attachments.find((a) => a.email_id === mapleEmail.id)
     const harbourAtt = store.tables.email_attachments.find((a) => a.email_id === harbourEmail.id)
 
-    // Both active authenticated users get uniform access to matched/unmatched emails, attachments, & conversations
-    for (const tok of ['admin-token', 'emp1-token']) {
-      const allEmails = await request(app).get('/api/emails?folder=All').set('Authorization', `Bearer ${tok}`)
-      expect(allEmails.status).toBe(200)
-      expect(allEmails.body.emails.length).toBe(3)
-      const unmatchedList = await request(app).get('/api/emails?folder=Unmatched').set('Authorization', `Bearer ${tok}`)
-      expect(unmatchedList.status).toBe(200)
-      expect(unmatchedList.body.emails.length).toBe(1)
-    }
+    // Admin sees all 3 emails including unmatched; Employee 1 sees only matched/linked client1 emails (1) and cannot see or match unmatched emails
+    const adminEmails = await request(app).get('/api/emails?folder=All').set('Authorization', 'Bearer admin-token')
+    expect(adminEmails.status).toBe(200)
+    expect(adminEmails.body.emails.length).toBe(3)
+    const adminUnmatched = await request(app).get('/api/emails?folder=Unmatched').set('Authorization', 'Bearer admin-token')
+    expect(adminUnmatched.status).toBe(200)
+    expect(adminUnmatched.body.emails.length).toBe(1)
+
+    const emp1Emails = await request(app).get('/api/emails?folder=All').set('Authorization', 'Bearer emp1-token')
+    expect(emp1Emails.status).toBe(200)
+    expect(emp1Emails.body.emails.map((e) => e.id)).toEqual([mapleEmail.id])
+    const emp1Unmatched = await request(app).get('/api/emails?folder=Unmatched').set('Authorization', 'Bearer emp1-token')
+    expect(emp1Unmatched.status).toBe(200)
+    expect(emp1Unmatched.body.emails).toEqual([])
+
+    const emp1HarbourAtt = await request(app)
+      .get(`/api/emails/${harbourEmail.id}/attachments/${harbourAtt.id}/download`)
+      .set('Authorization', 'Bearer emp1-token')
+    expect(emp1HarbourAtt.status).toBe(403)
 
     const emp1MapleAtt = await request(app)
       .get(`/api/emails/${mapleEmail.id}/attachments/${mapleAtt.id}/download`)
@@ -446,7 +456,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
       .post(`/api/emails/${unmatchedEmail.id}/match-client`)
       .set('Authorization', 'Bearer emp1-token')
       .send({ client_id: IDS.client1 })
-    expect(emp1Match.status).toBe(200)
+    expect(emp1Match.status).toBe(403)
 
     // Unauthenticated users are still rejected with 401
     expect((await request(app).get('/api/emails?folder=All')).status).toBe(401)
@@ -638,7 +648,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     expect(unauth.status).toBe(401)
 
     const empGmail = await request(app).get('/api/gmail/status').set('Authorization', 'Bearer emp1-token')
-    expect(empGmail.status).toBe(200)
+    expect(empGmail.status).toBe(403)
 
     const statusRes = await request(app).get('/api/gmail/status').set('Authorization', 'Bearer admin-token')
     expect(statusRes.status).toBe(200)
@@ -696,16 +706,16 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
       supabaseConfigured: true,
     })
 
-    // 1. All active users have uniform read/link access; cross-client and unmatched linking still rejected (403)
+    // 1. Employees only access assigned clients/projects; cross-employee, cross-client, and unmatched access are rejected (403)
     const emp1HarbourClient = await request(app).get(`/api/clients/${IDS.client2}`).set('Authorization', 'Bearer emp1-token')
-    expect(emp1HarbourClient.status).toBe(200)
+    expect(emp1HarbourClient.status).toBe(403)
 
     const emp2HarbourClient = await request(app).get(`/api/clients/${IDS.client2}`).set('Authorization', 'Bearer emp2-token')
     expect(emp2HarbourClient.body.emails.length).toBe(1)
     expect(emp2HarbourClient.body.conversations.length).toBe(1)
 
     const emp1ProjHarbour = await request(app).get(`/api/projects/${projHarbourEmp2}`).set('Authorization', 'Bearer emp1-token')
-    expect(emp1ProjHarbour.status).toBe(200)
+    expect(emp1ProjHarbour.status).toBe(403)
 
     // Cross-client links remain filtered out on GET /api/projects/:id for all users
     const emp2Proj2 = await request(app).get(`/api/projects/${IDS.projEmp2}`).set('Authorization', 'Bearer emp2-token')
@@ -784,9 +794,9 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     const activeResetRes = await request(app).post('/api/gmail/sync/reset').set('Authorization', 'Bearer admin-token')
     expect(activeResetRes.status).toBe(409)
 
-    // 2. Fresh Syncing connection cannot be reset by any user (409); Stale Syncing (> 30 min) CAN be recovered
+    // 2. Employees cannot reset sync locks (403); Fresh Syncing connection cannot be reset by admin (409)
     const empActiveReset = await request(app).post('/api/gmail/sync/reset').set('Authorization', 'Bearer emp1-token')
-    expect(empActiveReset.status).toBe(409)
+    expect(empActiveReset.status).toBe(403)
 
     store.tables.gmail_connections[0].updated_at = new Date(Date.now() - 35 * 60 * 1000).toISOString()
     const recovered = await claimGmailSyncLock(store.db)
@@ -1108,21 +1118,24 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     expect((await request(app).post('/api/gmail/disconnect').set('Authorization', 'Bearer client-token')).status).toBe(403)
     expect(systemUpdateCount).toBe(0)
 
-    // 2. Malformed connection_id returns 400 and explicit unauthorized connection_id returns 403 without touching systemDb
+    // 2. Non-admin employee is rejected (403); Admin malformed connection_id returns 400; unauthorized connection_id returns 403
     expect(
-      (await request(app).post('/api/gmail/disconnect').set('Authorization', 'Bearer emp1-token').send({ connection_id: 'bad-id' })).status
+      (await request(app).post('/api/gmail/disconnect').set('Authorization', 'Bearer emp1-token').send({})).status
+    ).toBe(403)
+    expect(
+      (await request(app).post('/api/gmail/disconnect').set('Authorization', 'Bearer admin-token').send({ connection_id: 'bad-id' })).status
     ).toBe(400)
     const crossTarget = await request(app)
       .post('/api/gmail/disconnect')
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
       .send({ connection_id: unauthorizedConnId })
     expect(crossTarget.status).toBe(403)
     expect(systemUpdateCount).toBe(0)
 
-    // 3. Authorized active company user (emp1) disconnects authorized company connection cleanly via resolveSystemDb()
+    // 3. Authorized Admin disconnects authorized company connection cleanly via resolveSystemDb()
     const discRes = await request(app)
       .post('/api/gmail/disconnect')
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
       .send({})
     expect(discRes.status).toBe(200)
     expect(discRes.body).toEqual({ status: 'Not Connected', connected: false })
@@ -1146,7 +1159,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     // Activity log recorded the disconnect without exposing OAuth tokens
     const logEntry = store.tables.activity_logs.find((l) => l.action === 'gmail.disconnected')
     expect(logEntry).toBeTruthy()
-    expect(logEntry.actor_id).toBe(IDS.emp1)
+    expect(logEntry.actor_id).toBe(IDS.admin)
     expect(logEntry.entity_id).toBe(authorizedConnId)
     expect(JSON.stringify(logEntry)).not.toContain('enc-access')
   })
@@ -1185,10 +1198,14 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
       }),
     })
 
-    // 1. Start OAuth on Instance A -> persists single-use nonce in gmail_oauth_states
+    // 1. Admin starts OAuth on Instance A -> persists single-use nonce in gmail_oauth_states (employees get 403)
+    expect(
+      (await request(appInstanceA).post('/api/gmail/oauth/start').set('Authorization', 'Bearer emp1-token').send({})).status
+    ).toBe(403)
+
     const startRes = await request(appInstanceA)
       .post('/api/gmail/oauth/start')
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
       .send({ client_id_override: 'test-client-id' })
     expect(startRes.status).toBe(200)
     expect(store.tables.gmail_oauth_states).toHaveLength(1)
@@ -1413,7 +1430,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
 
     const importRes = await request(app)
       .post('/api/gmail/import')
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
       .send({ date_from: '2026-01-01', date_to: '2026-06-30' })
 
     expect(importRes.status).toBe(201)
@@ -1622,7 +1639,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     // First batch capped at 1 page -> stops cleanly with has_more: true, next_page_token: 'tok-p2', status back to 'Connected'
     const batch1 = await request(app)
       .post('/api/gmail/import')
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
       .send({ date_from: '2026-01-01', date_to: '2026-06-30', max_pages: 1 })
     expect(batch1.status).toBe(201)
     expect(listAttempts).toBe(2) // recovered from initial 429 retry!
@@ -1635,7 +1652,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     // Resume next batch via /api/gmail/import/:id/retry -> imports page 2 with zero duplicates
     const batch2 = await request(app)
       .post(`/api/gmail/import/${batch1.body.sync_run.id}/retry`)
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
     expect(batch2.status).toBe(201)
     expect(batch2.body.sync_run.has_more).toBe(false)
     expect(batch2.body.sync_run.next_page_token).toBeNull()
@@ -1675,8 +1692,8 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
       sync_history: [],
     }
     const baseProps = {
-      currentUser: { id: IDS.admin, full_name: 'Admin', email: 'admin@northstar.ca' },
-      users: [{ id: IDS.admin, full_name: 'Admin', email: 'admin@northstar.ca', is_active: true }],
+      currentUser: { id: IDS.admin, full_name: 'Admin', email: 'admin@northstar.ca', role: 'admin' },
+      users: [{ id: IDS.admin, full_name: 'Admin', email: 'admin@northstar.ca', role: 'admin', is_active: true }],
       gmailStatus: connectedGmail,
       gmailCallbackNotice: null,
       onRefreshUsers: () => {},
@@ -1723,11 +1740,12 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     )
     expect(inboxHtml).toContain('Manage Gmail sync')
 
-    // App.jsx wires sidebar Manage Gmail sync, InboxPage.onOpenSettings, and SettingsPage controlled tab state
+    // App.jsx wires InboxPage.onOpenSettings and SettingsPage controlled tab state, with Gmail card moved out of main sidebar
     const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.jsx'), 'utf8')
     expect(appSource).toMatch(/const \[settingsTab,\s*setSettingsTab\] = useState\('General'\)/)
-    expect(appSource).toMatch(/const openGmailSettings = \(\) => \{\s*setSettingsTab\('Email integration'\)\s*openPage\('Settings'\)\s*\}/)
-    expect(appSource).toContain('<button onClick={openGmailSettings}>{sidebarGmailSummary.sidebarAction}')
+    expect(appSource).toContain("setSettingsTab('Email integration')")
+    expect(appSource).toContain("openPage('Settings')")
+    expect(appSource).not.toContain('className="gmail-card"')
     expect(appSource).toContain('onOpenSettings={openGmailSettings}')
     expect(appSource).toContain('activeTab={settingsTab}')
     expect(appSource).toContain('onTabChange={setSettingsTab}')
@@ -1814,7 +1832,7 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
 
     const dashRes = await request(app)
       .get('/api/reports/dashboard')
-      .set('Authorization', 'Bearer emp1-token')
+      .set('Authorization', 'Bearer admin-token')
 
     expect(dashRes.status).toBe(200)
     expect(dashRes.body.kpis.total_emails).toBe(3)
@@ -1825,6 +1843,14 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     expect(dashRes.body.kpis.unmatched_emails).toBe(1)
     expect(dashRes.body.kpis.email_attachments_count).toBe(1)
     expect(dashRes.body.kpis.email_conversations).toBe(2)
+
+    // Employee dashboard scopes out unmatched/unassigned emails (sees only their 2 assigned Maple emails)
+    const empDashRes = await request(app)
+      .get('/api/reports/dashboard')
+      .set('Authorization', 'Bearer emp1-token')
+    expect(empDashRes.status).toBe(200)
+    expect(empDashRes.body.kpis.total_emails).toBe(2)
+    expect(empDashRes.body.kpis.unmatched_emails).toBe(0)
 
     const mayVolume = dashRes.body.charts.monthly_email_volume.find((m) => m.monthKey === '2026-05')
     const junVolume = dashRes.body.charts.monthly_email_volume.find((m) => m.monthKey === '2026-06')
@@ -1843,24 +1869,24 @@ describe('Phase 3 Security Hardening: Email Isolation, Atomic Quota & OAuth', ()
     const html = renderToStaticMarkup(
       React.createElement(DashboardView, {
         data: dashRes.body,
-        user: store.tables.users[1],
-        gmailStatus: { status: 'Connected', gmail_account_email: 'inbox@northstar.ca' },
+        user: store.tables.users[0],
+        users: store.tables.users,
+        gmailStatus: {
+          status: 'Connected',
+          gmail_account_email: 'inbox@northstar.ca',
+          storage: { used_bytes: 2048, quota_bytes: 5368709120 },
+        },
         loading: false,
         onOpenPage: () => {},
         onNewProject: () => {},
-        onCompleteFollowUp: () => {},
-        onRefreshGmail: () => {},
-        notify: () => {},
       })
     )
-    expect(html).toContain('Imported emails')
-    expect(html).toContain('Unmatched emails')
-    expect(html).toContain('Email attachments')
-    expect(html).toContain('Monthly Gmail volume')
-    expect(html).toContain('Email matching &amp; status')
-    expect(html).toContain('67%')
-    expect(html).toContain('Recent imported emails')
-    expect(html).toContain('Unmatched Inquiry')
-    expect(html).toContain('Maple Project Kickoff')
+    expect(html).toContain('ACTIVE MAILBOXES')
+    expect(html).toContain('STORAGE USED')
+    expect(html).toContain('2.00 KB')
+    expect(html).toContain('INBOX SYNC &amp; UNREAD')
+    expect(html).toContain('3 synced messages')
+    expect(html).not.toContain('Monthly Gmail volume')
+    expect(html).not.toContain('Email matching &amp; status')
   })
 })

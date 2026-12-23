@@ -2,7 +2,7 @@ import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import { env, isSupabaseConfigured } from './config/env.js'
-import { createUserSupabaseClient, getSupabaseAdmin } from './config/supabase.js'
+import { createPublicSupabaseClient, createUserSupabaseClient, getSupabaseAdmin } from './config/supabase.js'
 import { createAuthMiddleware } from './middleware/auth.js'
 import { HttpError } from './utils/errors.js'
 import { createAuthRouter } from './routes/auth.js'
@@ -13,6 +13,7 @@ import { createCommunicationsRouter } from './routes/communications.js'
 import { createFollowUpsRouter } from './routes/followUps.js'
 import { createInboxRouter } from './routes/inbox.js'
 import { createGmailRouter } from './routes/gmail.js'
+import { createMailServerRouter } from './routes/mailServer.js'
 import { createReportsRouter } from './routes/reports.js'
 import { createActivityLogsRouter } from './routes/activityLogs.js'
 
@@ -28,11 +29,16 @@ export function createApp(deps = {}) {
   const getSystemDb = deps.getSystemDb || deps.getDb || (() => getSupabaseAdmin())
   const getStorage = deps.getStorage || (() => getSupabaseAdmin().storage)
   const getAdminAuth = deps.getAdminAuth || (() => getSupabaseAdmin().auth.admin)
-  const { requireAuth } = createAuthMiddleware({
+  const getPublicAuth = deps.getPublicAuth || (() => createPublicSupabaseClient().auth)
+  const { requireAuth, requireAdmin } = createAuthMiddleware({
     getDb,
     getAuthDb: getSystemDb,
     verifyToken: deps.verifyToken,
   })
+
+  if (env.trustProxyHops > 0) {
+    app.set('trust proxy', env.trustProxyHops)
+  }
 
   app.use(helmet())
   app.use(
@@ -54,13 +60,13 @@ export function createApp(deps = {}) {
     })
   })
 
-  app.use('/api', createAuthRouter({ getDb, getAdminAuth, requireAuth }))
-  app.use('/api', createClientsRouter({ getDb, requireAuth }))
-  app.use('/api', createLeadsRouter({ getDb, requireAuth }))
-  app.use('/api', createProjectsRouter({ getDb, getStorage, requireAuth }))
+  app.use('/api', createAuthRouter({ getDb, getSystemDb, getAdminAuth, getPublicAuth, requireAuth, requireAdmin }))
+  app.use('/api', createClientsRouter({ getDb, requireAuth, requireAdmin }))
+  app.use('/api', createLeadsRouter({ getDb, getSystemDb, requireAuth, requireAdmin }))
+  app.use('/api', createProjectsRouter({ getDb, getStorage, requireAuth, requireAdmin }))
   app.use('/api', createCommunicationsRouter({ getDb, requireAuth }))
   app.use('/api', createFollowUpsRouter({ getDb, requireAuth }))
-  app.use('/api', createInboxRouter({ getDb, getStorage, requireAuth }))
+  app.use('/api', createInboxRouter({ getDb, getStorage, requireAuth, requireAdmin }))
   app.use(
     '/api',
     createGmailRouter({
@@ -68,6 +74,7 @@ export function createApp(deps = {}) {
       getSystemDb,
       getStorage,
       requireAuth,
+      requireAdmin,
       oauthConfigured: deps.oauthConfigured,
       oauthExchange: deps.oauthExchange,
       gmailClientFactory: deps.gmailClientFactory,
@@ -76,8 +83,18 @@ export function createApp(deps = {}) {
       includeProjectDocs: deps.includeProjectDocsInQuota,
     })
   )
-  app.use('/api', createReportsRouter({ getDb, requireAuth }))
-  app.use('/api', createActivityLogsRouter({ getDb, requireAuth }))
+  app.use('/api', createReportsRouter({ getDb, requireAuth, requireAdmin }))
+  app.use('/api', createActivityLogsRouter({ getDb, requireAuth, requireAdmin }))
+  app.use(
+    '/api',
+    createMailServerRouter({
+      getDb,
+      getSystemDb,
+      getStorage,
+      requireAuth,
+      rateLimits: deps.mailRateLimits,
+    })
+  )
 
   app.use('/api', (req, res, next) => {
     next(new HttpError(404, `API route not found: ${req.method} ${req.originalUrl}`))

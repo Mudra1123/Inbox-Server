@@ -1,7 +1,7 @@
 import express from 'express'
 import { asyncHandler, HttpError, mapSupabaseError } from '../utils/errors.js'
 import { logActivity } from '../utils/activity.js'
-import { clientCreateSchema, clientUpdateSchema, validateBody } from '../utils/validation.js'
+import { clientCreateSchema, clientEmailLookupSchema, clientUpdateSchema, validateBody } from '../utils/validation.js'
 import { assertValidInternalAssignee } from '../utils/assignees.js'
 import {
   canUserAccessConversation,
@@ -14,13 +14,53 @@ const COMPLETED_PROJECT_STATUSES = new Set(['Completed', 'Delivered'])
 const PENDING_PROJECT_STATUSES = new Set(['New', 'Assigned', 'On Hold'])
 const ONGOING_PROJECT_STATUSES = new Set(['In Progress', 'Waiting for Client', 'Under Review', 'Revision Required'])
 
-export function canUserAccessClient(user, client) {
-  return Boolean(user && user.is_active && client)
+const PRE_014_STATUS_MAP = {
+  'New Lead': 'Lead',
+  Negotiation: 'Interested',
+  Converted: 'Active',
+  'Active Client': 'Active',
 }
 
-export function createClientsRouter({ getDb, requireAuth }) {
+function isMissingClientUnifiedColumnError(error) {
+  if (!error) return false
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    /column .* does not exist/i.test(String(error.message || ''))
+  )
+}
+
+function isPre014ClientSchemaError(error) {
+  if (!error) return false
+  return isMissingClientUnifiedColumnError(error) || error.code === '23514'
+}
+
+function sanitizeOrFilterEmail(email) {
+  return String(email || '').trim().toLowerCase().replace(/[,()]/g, '')
+}
+
+function buildPre014ClientFallback(payload) {
+  const { lead_source, estimated_value, follow_up_date, ...rest } = payload
+  const mappedStatus = rest.status ? (PRE_014_STATUS_MAP[rest.status] || rest.status) : rest.status
+  return mappedStatus !== undefined ? { ...rest, status: mappedStatus } : rest
+}
+
+export function canUserAccessClient(user, client) {
+  if (!user || !user.is_active || !client) return false
+  if (user.role === 'admin') return true
+  if (user.role === 'employee') {
+    return client.assigned_employee_id === user.id
+  }
+  return false
+}
+
+export function createClientsRouter({ getDb, requireAuth, requireAdmin }) {
   const router = express.Router()
   router.use('/clients', requireAuth)
+  const adminOnly = requireAdmin || ((req, res, next) => {
+    if (req.user?.role !== 'admin') return next(new HttpError(403, 'Administrator access required.'))
+    return next()
+  })
 
   router.get('/clients', requireAuth, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
@@ -114,7 +154,15 @@ export function createClientsRouter({ getDb, requireAuth }) {
     if (parsed.error) throw new HttpError(400, parsed.error, parsed.issues)
 
     const db = getDb(req.accessToken)
-    const assignedEmployeeId = parsed.data.assigned_employee_id || req.user.id
+    if (
+      req.user.role !== 'admin' &&
+      parsed.data.assigned_employee_id &&
+      parsed.data.assigned_employee_id !== req.user.id
+    ) {
+      throw new HttpError(403, 'Employees can only create clients assigned to themselves.')
+    }
+    const assignedEmployeeId =
+      req.user.role === 'admin' ? (parsed.data.assigned_employee_id || req.user.id) : req.user.id
     await assertValidInternalAssignee(db, assignedEmployeeId)
 
     const payload = {
@@ -126,21 +174,45 @@ export function createClientsRouter({ getDb, requireAuth }) {
 
     // Prevent duplicate client by primary or alternative email without leaking
     // confidential company names belonging to another employee's client (H-1).
+    const safePrimaryEmail = sanitizeOrFilterEmail(payload.email)
     const { data: existing } = await db
       .from('clients')
       .select('id')
-      .or(`email.ilike.${payload.email},alternative_email.ilike.${payload.email}`)
+      .or(`email.ilike.${safePrimaryEmail},alternative_email.ilike.${safePrimaryEmail}`)
       .limit(1)
 
     if (existing && existing.length > 0) {
       throw new HttpError(409, 'A client with this email address already exists.')
     }
 
-    const { data, error } = await db
+    if (payload.alternative_email) {
+      const safeAltEmail = sanitizeOrFilterEmail(payload.alternative_email)
+      const { data: existingAlt } = await db
+        .from('clients')
+        .select('id')
+        .or(`email.ilike.${safeAltEmail},alternative_email.ilike.${safeAltEmail}`)
+        .limit(1)
+      if (existingAlt && existingAlt.length > 0) {
+        throw new HttpError(409, 'A client with this alternative email address already exists.')
+      }
+    }
+
+    let { data, error } = await db
       .from('clients')
       .insert(payload)
       .select('*, assigned_employee:users!clients_assigned_employee_id_fkey(id, full_name, email, avatar_initials)')
       .single()
+
+    // Defensive fallback if Migration 014 unified lead columns or status enum updates are not yet in live DB
+    if (error && isPre014ClientSchemaError(error)) {
+      const retry = await db
+        .from('clients')
+        .insert(buildPre014ClientFallback(payload))
+        .select('*, assigned_employee:users!clients_assigned_employee_id_fkey(id, full_name, email, avatar_initials)')
+        .single()
+      data = retry.data
+      error = retry.error
+    }
 
     if (error?.code === '23505') {
       throw new HttpError(409, 'A client with this email address already exists.')
@@ -159,14 +231,15 @@ export function createClientsRouter({ getDb, requireAuth }) {
   }))
 
   router.post('/clients/match-email', requireAuth, asyncHandler(async (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase()
-    if (!email) throw new HttpError(400, 'Email is required for client matching')
+    const parsed = validateBody(clientEmailLookupSchema, req.body)
+    if (parsed.error) throw new HttpError(400, parsed.error, parsed.issues)
 
+    const safeEmail = sanitizeOrFilterEmail(parsed.data.email)
     const db = getDb(req.accessToken)
     const { data, error } = await db
       .from('clients')
       .select('id, client_code, name, company_name, email, alternative_email, status, assigned_employee_id')
-      .or(`email.ilike.${email},alternative_email.ilike.${email}`)
+      .or(`email.ilike.${safeEmail},alternative_email.ilike.${safeEmail}`)
       .limit(1)
       .maybeSingle()
 
@@ -284,16 +357,72 @@ export function createClientsRouter({ getDb, requireAuth }) {
       throw new HttpError(403, 'You are not authorized to modify this client.')
     }
 
+    if (
+      req.user.role !== 'admin' &&
+      'assigned_employee_id' in parsed.data &&
+      parsed.data.assigned_employee_id !== existing.assigned_employee_id
+    ) {
+      throw new HttpError(403, 'Employees cannot reassign clients to another team member.')
+    }
     if ('assigned_employee_id' in parsed.data && parsed.data.assigned_employee_id) {
       await assertValidInternalAssignee(db, parsed.data.assigned_employee_id)
     }
 
-    const { data, error } = await db
+    const updateFields = { ...parsed.data }
+    if (req.user.role !== 'admin') {
+      delete updateFields.assigned_employee_id
+      delete updateFields.is_demo
+    }
+
+    if (updateFields.email && updateFields.email.toLowerCase() !== String(existing.email || '').toLowerCase()) {
+      const safePrimary = sanitizeOrFilterEmail(updateFields.email)
+      const { data: dupPrimary } = await db
+        .from('clients')
+        .select('id')
+        .or(`email.ilike.${safePrimary},alternative_email.ilike.${safePrimary}`)
+        .limit(2)
+      if ((dupPrimary || []).some((c) => c.id !== existing.id)) {
+        throw new HttpError(409, 'A client with this email address already exists.')
+      }
+    }
+    if (
+      updateFields.alternative_email &&
+      updateFields.alternative_email.toLowerCase() !== String(existing.alternative_email || '').toLowerCase()
+    ) {
+      const safeAlt = sanitizeOrFilterEmail(updateFields.alternative_email)
+      const { data: dupAlt } = await db
+        .from('clients')
+        .select('id')
+        .or(`email.ilike.${safeAlt},alternative_email.ilike.${safeAlt}`)
+        .limit(2)
+      if ((dupAlt || []).some((c) => c.id !== existing.id)) {
+        throw new HttpError(409, 'A client with this alternative email address already exists.')
+      }
+    }
+
+    let { data, error } = await db
       .from('clients')
-      .update(parsed.data)
+      .update(updateFields)
       .eq('id', req.params.id)
       .select('*, assigned_employee:users!clients_assigned_employee_id_fkey(id, full_name, email, avatar_initials)')
       .single()
+
+    if (error && isPre014ClientSchemaError(error)) {
+      const fallbackPatch = buildPre014ClientFallback(updateFields)
+      if (Object.keys(fallbackPatch).length > 0) {
+        const retry = await db
+          .from('clients')
+          .update(fallbackPatch)
+          .eq('id', req.params.id)
+          .select('*, assigned_employee:users!clients_assigned_employee_id_fkey(id, full_name, email, avatar_initials)')
+          .single()
+        data = retry.data
+        error = retry.error
+      }
+    }
+    if (error?.code === '23505') {
+      throw new HttpError(409, 'A client with this email address already exists.')
+    }
     if (error) throw mapSupabaseError(error, 'Failed to update client')
 
     await logActivity(db, {
@@ -308,7 +437,7 @@ export function createClientsRouter({ getDb, requireAuth }) {
     res.json({ client: data })
   }))
 
-  router.delete('/clients/:id', requireAuth, asyncHandler(async (req, res) => {
+  router.delete('/clients/:id', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const { data: existing } = await db.from('clients').select('id, name, company_name').eq('id', req.params.id).maybeSingle()
     if (!existing) throw new HttpError(404, 'Client not found')

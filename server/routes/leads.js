@@ -5,9 +5,63 @@ import { leadCreateSchema, leadUpdateSchema, validateBody } from '../utils/valid
 import { assertValidInternalAssignee } from '../utils/assignees.js'
 import { canUserAccessClient } from './clients.js'
 
-export function createLeadsRouter({ getDb, requireAuth }) {
+function isSequencePermissionError(error, seqName) {
+  if (!error) return false
+  const msg = String(error.message || '')
+  return error.code === '42501' && new RegExp(`permission denied for sequence\\s+.*${seqName}`, 'i').test(msg)
+}
+
+function isUniqueConstraintForColumn(error, column) {
+  return error?.code === '23505' && new RegExp(column, 'i').test(String(error.message || ''))
+}
+
+async function generateNextCode(sysDb, table, column, prefix, startAt = 1001) {
+  const { data, error } = await sysDb.from(table).select(column)
+  if (error) throw mapSupabaseError(error, `Failed to determine next ${column}`)
+  const pattern = new RegExp(`^${prefix}(\\d+)$`, 'i')
+  let maxNum = startAt - 1
+  for (const row of data || []) {
+    const match = String(row?.[column] || '').trim().match(pattern)
+    if (match) {
+      const n = Number(match[1])
+      if (Number.isFinite(n) && n > maxNum) maxNum = n
+    }
+  }
+  return `${prefix}${maxNum + 1}`
+}
+
+async function insertWithSequenceFallback({ db, getSystemDb, table, column, prefix, seqName, payload, selectClause }) {
+  let { data, error } = await db.from(table).insert(payload).select(selectClause).single()
+  if (error && isSequencePermissionError(error, seqName) && typeof getSystemDb === 'function') {
+    const sysDb = getSystemDb()
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const fallbackCode = await generateNextCode(sysDb, table, column, prefix)
+      const retryPayload = { ...payload, [column]: fallbackCode }
+      const retry = await db.from(table).insert(retryPayload).select(selectClause).single()
+      data = retry.data
+      error = retry.error
+      if (!error || !isUniqueConstraintForColumn(error, column)) break
+    }
+  }
+  return { data, error }
+}
+
+export function canUserAccessLead(user, lead) {
+  if (!user || !user.is_active || !lead) return false
+  if (user.role === 'admin') return true
+  if (user.role === 'employee') {
+    return lead.assigned_employee_id === user.id
+  }
+  return false
+}
+
+export function createLeadsRouter({ getDb, getSystemDb, requireAuth, requireAdmin }) {
   const router = express.Router()
   router.use('/leads', requireAuth)
+  const adminOnly = requireAdmin || ((req, res, next) => {
+    if (req.user?.role !== 'admin') return next(new HttpError(403, 'Administrator access required.'))
+    return next()
+  })
 
   router.get('/leads', requireAuth, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
@@ -24,7 +78,7 @@ export function createLeadsRouter({ getDb, requireAuth }) {
     const { data, error } = await query
     if (error) throw mapSupabaseError(error, 'Failed to fetch leads')
 
-    let list = data || []
+    let list = (data || []).filter((l) => canUserAccessLead(req.user, l))
     if (search && String(search).trim()) {
       const needle = String(search).trim().toLowerCase()
       list = list.filter((l) =>
@@ -44,7 +98,15 @@ export function createLeadsRouter({ getDb, requireAuth }) {
     if (parsed.error) throw new HttpError(400, parsed.error, parsed.issues)
 
     const db = getDb(req.accessToken)
-    const assignedEmployeeId = parsed.data.assigned_employee_id || req.user.id
+    if (
+      req.user.role !== 'admin' &&
+      parsed.data.assigned_employee_id &&
+      parsed.data.assigned_employee_id !== req.user.id
+    ) {
+      throw new HttpError(403, 'Employees can only create leads assigned to themselves.')
+    }
+    const assignedEmployeeId =
+      req.user.role === 'admin' ? (parsed.data.assigned_employee_id || req.user.id) : req.user.id
     await assertValidInternalAssignee(db, assignedEmployeeId)
 
     const payload = {
@@ -54,12 +116,25 @@ export function createLeadsRouter({ getDb, requireAuth }) {
       created_by: req.user.id,
     }
 
-    const { data, error } = await db
-      .from('leads')
-      .insert(payload)
-      .select('*, assigned_employee:users!leads_assigned_employee_id_fkey(id, full_name, email, avatar_initials)')
-      .single()
-    if (error) throw mapSupabaseError(error, 'Failed to create lead')
+    const { data, error } = await insertWithSequenceFallback({
+      db,
+      getSystemDb,
+      table: 'leads',
+      column: 'lead_code',
+      prefix: 'LD-',
+      seqName: 'lead_code_seq',
+      payload,
+      selectClause: '*, assigned_employee:users!leads_assigned_employee_id_fkey(id, full_name, email, avatar_initials)',
+    })
+    if (error) {
+      if (error.code === '23505') {
+        throw new HttpError(409, 'An active lead with this email address already exists in the pipeline.', { code: error.code })
+      }
+      throw mapSupabaseError(error, 'Failed to create lead')
+    }
+    if (!data) {
+      throw new HttpError(500, 'Lead creation did not return a saved record.')
+    }
 
     await logActivity(db, {
       actor: req.user,
@@ -77,6 +152,23 @@ export function createLeadsRouter({ getDb, requireAuth }) {
     if (parsed.error) throw new HttpError(400, parsed.error, parsed.issues)
 
     const db = getDb(req.accessToken)
+    const { data: existing, error: fetchErr } = await db
+      .from('leads')
+      .select('*')
+      .eq('id', req.params.id)
+      .single()
+    if (fetchErr) throw mapSupabaseError(fetchErr, 'Lead not found')
+    if (!canUserAccessLead(req.user, existing)) {
+      throw new HttpError(403, 'You are not authorized to modify this lead.')
+    }
+    if (
+      req.user.role !== 'admin' &&
+      'assigned_employee_id' in parsed.data &&
+      parsed.data.assigned_employee_id &&
+      parsed.data.assigned_employee_id !== existing.assigned_employee_id
+    ) {
+      throw new HttpError(403, 'Employees cannot reassign leads to another team member.')
+    }
     if ('assigned_employee_id' in parsed.data && parsed.data.assigned_employee_id) {
       await assertValidInternalAssignee(db, parsed.data.assigned_employee_id)
     }
@@ -86,7 +178,12 @@ export function createLeadsRouter({ getDb, requireAuth }) {
       .eq('id', req.params.id)
       .select('*, assigned_employee:users!leads_assigned_employee_id_fkey(id, full_name, email, avatar_initials)')
       .single()
-    if (error) throw mapSupabaseError(error, 'Failed to update lead')
+    if (error) {
+      if (error.code === '23505') {
+        throw new HttpError(409, 'An active lead with this email address already exists in the pipeline.', { code: error.code })
+      }
+      throw mapSupabaseError(error, 'Failed to update lead')
+    }
 
     await logActivity(db, {
       actor: req.user,
@@ -108,6 +205,9 @@ export function createLeadsRouter({ getDb, requireAuth }) {
       .eq('id', req.params.id)
       .single()
     if (leadErr) throw mapSupabaseError(leadErr, 'Lead not found')
+    if (!canUserAccessLead(req.user, lead)) {
+      throw new HttpError(403, 'You are not authorized to convert this lead.')
+    }
 
     if (lead.converted_client_id) {
       const { data: existingClient } = await db
@@ -121,13 +221,26 @@ export function createLeadsRouter({ getDb, requireAuth }) {
       return res.json({ lead, client: existingClient, already_converted: true })
     }
 
-    // Check if a client with the same email already exists (avoid duplicates)
-    const { data: matchedClient } = await db
+    // Check if a client with the same primary or alternative email already exists (avoid duplicates)
+    const safeLeadEmail = String(lead.email || '').trim().toLowerCase().replace(/[,()]/g, '')
+    const { data: matchedPrimary } = await db
       .from('clients')
       .select('*')
-      .or(`email.ilike.${lead.email},alternative_email.ilike.${lead.email}`)
+      .or(`email.ilike.${safeLeadEmail},alternative_email.ilike.${safeLeadEmail}`)
       .limit(1)
       .maybeSingle()
+
+    let matchedClient = matchedPrimary
+    if (!matchedClient && lead.alternative_email) {
+      const safeLeadAlt = String(lead.alternative_email || '').trim().toLowerCase().replace(/[,()]/g, '')
+      const { data: matchedAlt } = await db
+        .from('clients')
+        .select('*')
+        .or(`email.ilike.${safeLeadAlt},alternative_email.ilike.${safeLeadAlt}`)
+        .limit(1)
+        .maybeSingle()
+      matchedClient = matchedAlt
+    }
 
     if (matchedClient && !canUserAccessClient(req.user, matchedClient)) {
       throw new HttpError(403, 'A client with this email already exists and is assigned to another team member.')
@@ -135,9 +248,14 @@ export function createLeadsRouter({ getDb, requireAuth }) {
 
     let client = matchedClient
     if (!client) {
-      const { data: createdClient, error: clientErr } = await db
-        .from('clients')
-        .insert({
+      const { data: createdClient, error: clientErr } = await insertWithSequenceFallback({
+        db,
+        getSystemDb,
+        table: 'clients',
+        column: 'client_code',
+        prefix: 'CL-',
+        seqName: 'client_code_seq',
+        payload: {
           name: lead.contact_name,
           company_name: lead.company_name,
           email: lead.email.toLowerCase(),
@@ -149,13 +267,14 @@ export function createLeadsRouter({ getDb, requireAuth }) {
           client_type: lead.client_type || 'Corporate',
           status: 'Active',
           date_added: new Date().toISOString().slice(0, 10),
-          assigned_employee_id: lead.assigned_employee_id || req.user.id,
+          assigned_employee_id:
+            req.user.role === 'admin' ? (lead.assigned_employee_id || req.user.id) : req.user.id,
           internal_notes: lead.communication_notes || `Converted from lead ${lead.lead_code}`,
           is_demo: Boolean(lead.is_demo),
           created_by: req.user.id,
-        })
-        .select('*')
-        .single()
+        },
+        selectClause: '*',
+      })
       if (clientErr) throw mapSupabaseError(clientErr, 'Failed to create client from lead')
       client = createdClient
     } else if (client.status !== 'Active') {
@@ -192,7 +311,7 @@ export function createLeadsRouter({ getDb, requireAuth }) {
     res.json({ lead: updatedLead, client })
   }))
 
-  router.delete('/leads/:id', requireAuth, asyncHandler(async (req, res) => {
+  router.delete('/leads/:id', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const { data: existing } = await db.from('leads').select('id, contact_name, company_name').eq('id', req.params.id).maybeSingle()
     if (!existing) throw new HttpError(404, 'Lead not found')

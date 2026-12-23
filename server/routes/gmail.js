@@ -65,6 +65,7 @@ export function createGmailRouter({
   getSystemDb,
   getStorage,
   requireAuth,
+  requireAdmin,
   oauthConfigured,
   oauthExchange,
   gmailClientFactory,
@@ -73,6 +74,10 @@ export function createGmailRouter({
   includeProjectDocs,
 } = {}) {
   const router = express.Router()
+  const adminOnly = requireAdmin || ((req, res, next) => {
+    if (req.user?.role !== 'admin') return next(new HttpError(403, 'Administrator access required.'))
+    return next()
+  })
   const resolveSystemDb = () => (getSystemDb ? getSystemDb() : getDb())
   const stateManager =
     externalStateManager ||
@@ -86,7 +91,7 @@ export function createGmailRouter({
   const isOAuthReady = () =>
     oauthConfigured !== undefined ? Boolean(oauthConfigured) : isGoogleOAuthConfigured()
 
-  router.get('/gmail/status', requireAuth, asyncHandler(async (req, res) => {
+  router.get('/gmail/status', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const status = await getGmailConnectionStatus(db, {
       oauthConfigured: isOAuthReady(),
@@ -96,9 +101,9 @@ export function createGmailRouter({
     res.json(status)
   }))
 
-  router.post('/gmail/oauth/start', requireAuth, asyncHandler(async (req, res) => {
-    if (!['admin', 'employee'].includes(req.user?.role)) {
-      throw new HttpError(403, 'Active company user access required to connect Gmail.')
+  router.post('/gmail/oauth/start', requireAuth, adminOnly, asyncHandler(async (req, res) => {
+    if (req.user?.role !== 'admin') {
+      throw new HttpError(403, 'Only administrators can connect Gmail.')
     }
     if (!isOAuthReady()) {
       throw new HttpError(
@@ -156,8 +161,8 @@ export function createGmailRouter({
       if (!activeUser.is_active) {
         throw new HttpError(403, 'OAuth callback rejected: user account is inactive.')
       }
-      if (!['admin', 'employee'].includes(activeUser.role)) {
-        throw new HttpError(403, 'OAuth callback rejected: company user access required.')
+      if (activeUser.role !== 'admin') {
+        throw new HttpError(403, 'OAuth callback rejected: administrator access required.')
       }
 
       if (!isOAuthReady() && !oauthExchange) {
@@ -207,9 +212,9 @@ export function createGmailRouter({
     }
   }))
 
-  router.post('/gmail/disconnect', requireAuth, asyncHandler(async (req, res) => {
-    if (!['admin', 'employee'].includes(req.user?.role)) {
-      throw new HttpError(403, 'Active company user access required to disconnect Gmail.')
+  router.post('/gmail/disconnect', requireAuth, adminOnly, asyncHandler(async (req, res) => {
+    if (req.user?.role !== 'admin') {
+      throw new HttpError(403, 'Only administrators can disconnect Gmail.')
     }
 
     const userDb = getDb(req.accessToken)
@@ -268,7 +273,7 @@ export function createGmailRouter({
     res.json({ status: 'Not Connected', connected: false })
   }))
 
-  router.post('/gmail/import', requireAuth, asyncHandler(async (req, res) => {
+  router.post('/gmail/import', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const dateFrom = String(req.body?.date_from || DEFAULT_HISTORICAL_FROM)
     const dateTo = String(req.body?.date_to || DEFAULT_HISTORICAL_TO)
     if (!DATE_RE.test(dateFrom) || !DATE_RE.test(dateTo) || dateFrom > dateTo) {
@@ -310,7 +315,7 @@ export function createGmailRouter({
     res.status(201).json({ sync_run: run })
   }))
 
-  router.post('/gmail/import/:id/retry', requireAuth, asyncHandler(async (req, res) => {
+  router.post('/gmail/import/:id/retry', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = resolveSystemDb()
     const { data: prevRun, error } = await db
       .from('email_sync_history')
@@ -352,7 +357,7 @@ export function createGmailRouter({
   }))
 
   // Admin-only stale sync lock reset (never resets an active non-stale Syncing import)
-  router.post('/gmail/sync/reset', requireAuth, asyncHandler(async (req, res) => {
+  router.post('/gmail/sync/reset', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = resolveSystemDb()
     const result = await resetStaleGmailSyncLock(db)
     if (result.reset) {
@@ -368,7 +373,7 @@ export function createGmailRouter({
   }))
 
   // Unified quota-enforced single-email ingestion endpoint (Admin/Sync pipeline)
-  router.post('/gmail/ingest', requireAuth, asyncHandler(async (req, res) => {
+  router.post('/gmail/ingest', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const msg = req.body?.message
     if (!msg?.gmail_message_id || !msg?.gmail_thread_id || !msg?.from_email) {
       throw new HttpError(400, 'gmail_message_id, gmail_thread_id, and from_email are required.')

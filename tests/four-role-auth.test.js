@@ -329,10 +329,10 @@ describe('One common user type: unified login, single dashboard & uniform authen
     expect(reloadSignOutCalls).toBe(1)
   })
 
-  it('gives all active authenticated users the same API permissions while blocking unauthenticated requests and preserving safety checks', async () => {
+  it('enforces admin-only routes vs employee assigned-only API permissions while blocking unauthenticated requests', async () => {
     const { app } = buildApp()
 
-    const protectedRoutes = [
+    const sharedRoutes = [
       ['get', '/api/clients'],
       ['get', '/api/leads'],
       ['get', '/api/projects'],
@@ -342,23 +342,37 @@ describe('One common user type: unified login, single dashboard & uniform authen
       ['get', '/api/conversations'],
       ['get', '/api/reports/dashboard'],
       ['get', '/api/users'],
-      ['get', '/api/gmail/status'],
-      ['get', '/api/activity-logs'],
-      ['get', '/api/email-sync-history'],
     ]
 
-    for (const [method, url] of protectedRoutes) {
+    for (const [method, url] of sharedRoutes) {
       expect((await request(app)[method](url)).status).toBe(401)
       expect((await request(app)[method](url).set('Authorization', 'Bearer tok-inactive')).status).toBe(403)
       expect((await request(app)[method](url).set('Authorization', 'Bearer tok-user-1')).status).toBe(200)
       expect((await request(app)[method](url).set('Authorization', 'Bearer tok-user-2')).status).toBe(200)
     }
 
+    const adminOnlyRoutes = [
+      ['get', '/api/gmail/status'],
+      ['get', '/api/activity-logs'],
+      ['get', '/api/email-sync-history'],
+      ['get', '/api/reports/monthly'],
+      ['get', '/api/reports/clients'],
+      ['get', '/api/reports/projects'],
+      ['get', '/api/reports/export'],
+    ]
+
+    for (const [method, url] of adminOnlyRoutes) {
+      expect((await request(app)[method](url)).status).toBe(401)
+      expect((await request(app)[method](url).set('Authorization', 'Bearer tok-inactive')).status).toBe(403)
+      expect((await request(app)[method](url).set('Authorization', 'Bearer tok-user-1')).status).toBe(200)
+      expect((await request(app)[method](url).set('Authorization', 'Bearer tok-user-2')).status).toBe(403)
+    }
+
     // Separate Client Portal / Manager role endpoints are no longer active
     expect((await request(app).get('/api/client-portal/overview').set('Authorization', 'Bearer tok-user-1')).status).toBe(404)
     expect((await request(app).get('/api/admin/client-portal-links').set('Authorization', 'Bearer tok-user-1')).status).toBe(404)
 
-    // Duplicate email error does not leak company_name; inactive assignee is rejected; self-deactivation is blocked
+    // Duplicate email error does not leak company_name; employee cannot assign inactive/other user; admin validates active assignee
     const dupRes = await request(app)
       .post('/api/clients')
       .set('Authorization', 'Bearer tok-user-2')
@@ -366,11 +380,17 @@ describe('One common user type: unified login, single dashboard & uniform authen
     expect(dupRes.status).toBe(409)
     expect(dupRes.body.error).not.toContain('Beta Pines Logistics')
 
-    const badAssignee = await request(app)
+    const badAssigneeAdmin = await request(app)
+      .post('/api/clients')
+      .set('Authorization', 'Bearer tok-user-1')
+      .send({ name: 'Bad', company_name: 'Bad Co', email: 'bad@co.ca', assigned_employee_id: INACTIVE_ID })
+    expect(badAssigneeAdmin.status).toBe(400)
+
+    const crossAssignEmp = await request(app)
       .post('/api/clients')
       .set('Authorization', 'Bearer tok-user-2')
       .send({ name: 'Bad', company_name: 'Bad Co', email: 'bad@co.ca', assigned_employee_id: INACTIVE_ID })
-    expect(badAssignee.status).toBe(400)
+    expect(crossAssignEmp.status).toBe(403)
 
     const selfDeactivate = await request(app)
       .put(`/api/users/${USER_1_ID}`)
@@ -379,7 +399,7 @@ describe('One common user type: unified login, single dashboard & uniform authen
     expect(selfDeactivate.status).toBe(403)
   })
 
-  it('renders a single common AuthGate login screen (without role selector) and same DashboardView for all users', () => {
+  it('renders a single AuthGate login screen (no role selector, no public signup) and role-appropriate DashboardView', () => {
     const authHtml = renderToStaticMarkup(
       React.createElement(AuthGate, {
         supabaseClient: { auth: {} },
@@ -387,28 +407,53 @@ describe('One common user type: unified login, single dashboard & uniform authen
       })
     )
     expect(authHtml).toContain('Sign in to workspace')
+    expect(authHtml).toContain('Portal ID or email')
+    expect(authHtml).toContain('aria-label="Show password"')
     expect(authHtml).not.toContain('Select Login Role')
     expect(authHtml).not.toContain('name="loginRole"')
+    expect(authHtml).not.toContain('Register team access')
 
-    for (const user of [
-      { id: USER_1_ID, full_name: 'Primary User', role: 'admin' },
-      { id: USER_2_ID, full_name: 'Secondary User', role: 'employee' },
-    ]) {
-      const dashHtml = renderToStaticMarkup(
-        React.createElement(DashboardView, {
-          data: { kpis: { total_clients: 2, active_clients: 2, total_projects: 1 } },
-          user,
-          gmailStatus: { status: 'Not Connected', oauth_configured: false, read_only: true },
-          loading: false,
-          onOpenPage: () => {},
-          onNewProject: () => {},
-          onCompleteFollowUp: () => {},
-          onRefreshGmail: () => {},
-          notify: () => {},
-        })
-      )
-      expect(dashHtml).toContain('Welcome back,')
-      expect(dashHtml).toContain('Connect Company Gmail')
-    }
+    const adminDashHtml = renderToStaticMarkup(
+      React.createElement(DashboardView, {
+        data: { kpis: { total_projects: 1, ongoing_projects: 1 } },
+        user: { id: USER_1_ID, full_name: 'Primary User', role: 'admin' },
+        users: [
+          { id: USER_1_ID, full_name: 'Primary User', email: 'primary@tejaskpai.com', is_active: true },
+          { id: USER_2_ID, full_name: 'Secondary User', email: 'secondary@tejaskpai.com', is_active: true },
+        ],
+        projects: [{ id: 'proj-1', name: 'Portal Rollout', status: 'Ongoing' }],
+        gmailStatus: { status: 'Not Connected', oauth_configured: false, read_only: true },
+        loading: false,
+        onOpenPage: () => {},
+      })
+    )
+    expect(adminDashHtml).not.toContain('Welcome back')
+    expect(adminDashHtml).toContain('EMAILS SENT')
+    expect(adminDashHtml).toContain('EMAILS RECEIVED')
+    expect(adminDashHtml).toContain('DELIVERY RATE')
+    expect(adminDashHtml).toContain('BOUNCE RATE')
+    expect(adminDashHtml).toContain('Projects &amp; Delivery')
+    expect(adminDashHtml).toContain('Mailboxes')
+    expect(adminDashHtml).toContain('Portal Activity &amp; Mail Analytics')
+    expect(adminDashHtml).not.toContain('Add Domain')
+
+    const empDashHtml = renderToStaticMarkup(
+      React.createElement(DashboardView, {
+        data: { kpis: { total_projects: 1, ongoing_projects: 1 } },
+        user: { id: USER_2_ID, full_name: 'Secondary User', role: 'employee' },
+        clients: [{ id: 'c1', company_name: 'Maple Studio', email: 'c@maple.ca', status: 'Active' }],
+        projects: [{ id: 'proj-1', name: 'Portal Rollout', status: 'In Progress' }],
+        followUps: [],
+        mailOverview: null,
+        loading: false,
+        onOpenPage: () => {},
+      })
+    )
+    expect(empDashHtml).toContain('MY ASSIGNED CLIENTS')
+    expect(empDashHtml).toContain('MY ACTIVE PROJECTS')
+    expect(empDashHtml).toContain('PENDING / OVERDUE TASKS')
+    expect(empDashHtml).toContain('COMPLETED TASKS')
+    expect(empDashHtml).toContain('My Company Mailbox')
+    expect(empDashHtml).not.toContain('Domains')
   })
 })

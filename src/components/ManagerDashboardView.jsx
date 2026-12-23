@@ -5,11 +5,9 @@ import {
 import {
   Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
+import { formatPortalSmartDate } from '../utils/dateFormat'
 
-const dateLabel = (value, options = { month: 'short', day: 'numeric' }) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', options).format(new Date(value))
-}
+const dateLabel = (value) => formatPortalSmartDate(value)
 
 export function ManagerDashboardView({ data, user, clients = [], projects = [], users = [], loading, onOpenPage, onNewProject, onCompleteFollowUp }) {
   const k = data?.kpis || {}

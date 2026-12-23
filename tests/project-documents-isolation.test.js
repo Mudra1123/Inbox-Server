@@ -260,30 +260,34 @@ describe('Requirement #8: Project Document Access Isolation', () => {
     expect(upRes.body.document.uploaded_by).toBe(IDS.assignedEmp)
     expect(upRes.body.document.storage_path.startsWith(`${IDS.projectMain}/`)).toBe(true)
 
-    // Any active authenticated user can delete project documents under uniform permissions
-    const delRes = await request(app)
+    // Employees cannot delete project documents (403); Admins can delete (200)
+    const empDelRes = await request(app)
       .delete(`/api/projects/${IDS.projectMain}/documents/${upRes.body.document.id}`)
       .set('Authorization', 'Bearer assigned-token')
-    expect(delRes.status).toBe(200)
+    expect(empDelRes.status).toBe(403)
+
+    const adminDelRes = await request(app)
+      .delete(`/api/projects/${IDS.projectMain}/documents/${upRes.body.document.id}`)
+      .set('Authorization', 'Bearer admin-token')
+    expect(adminDelRes.status).toBe(200)
   })
 
-  it('allows project creator access to documents even when assigned to someone else', async () => {
+  it('blocks project creator access to documents once project and client are assigned to another employee', async () => {
     const listRes = await request(app)
       .get(`/api/projects/${IDS.projectMain}/documents`)
       .set('Authorization', 'Bearer creator-token')
-    expect(listRes.status).toBe(200)
+    expect(listRes.status).toBe(403)
 
     const dlRes = await request(app)
       .get(`/api/projects/${IDS.projectMain}/documents/${IDS.docMain}/download`)
       .set('Authorization', 'Bearer creator-token')
-    expect(dlRes.status).toBe(200)
+    expect(dlRes.status).toBe(403)
 
     const upRes = await request(app)
       .post(`/api/projects/${IDS.projectMain}/documents`)
       .set('Authorization', 'Bearer creator-token')
       .attach('file', Buffer.from('%PDF-creator'), 'creator-note.pdf')
-    expect(upRes.status).toBe(201)
-    expect(upRes.body.document.uploaded_by).toBe(IDS.creatorEmp)
+    expect(upRes.status).toBe(403)
   })
 
   it('allows client-assigned employee access to documents for that client project', async () => {
@@ -305,21 +309,21 @@ describe('Requirement #8: Project Document Access Isolation', () => {
     expect(upRes.body.document.uploaded_by).toBe(IDS.clientOwnerEmp)
   })
 
-  it('grants active authenticated users uniform document access while rejecting unauthenticated and invalid-path access', async () => {
+  it('blocks unrelated employees from another employee project documents while rejecting unauthenticated access', async () => {
     const detailRes = await request(app)
       .get(`/api/projects/${IDS.projectMain}`)
       .set('Authorization', 'Bearer unrelated-token')
-    expect(detailRes.status).toBe(200)
+    expect(detailRes.status).toBe(403)
 
     const listRes = await request(app)
       .get(`/api/projects/${IDS.projectMain}/documents`)
       .set('Authorization', 'Bearer unrelated-token')
-    expect(listRes.status).toBe(200)
+    expect(listRes.status).toBe(403)
 
     const dlRes = await request(app)
       .get(`/api/projects/${IDS.projectMain}/documents/${IDS.docMain}/download`)
       .set('Authorization', 'Bearer unrelated-token')
-    expect(dlRes.status).toBe(200)
+    expect(dlRes.status).toBe(403)
 
     // Unauthenticated access still blocked with 401
     expect((await request(app).get(`/api/projects/${IDS.projectMain}/documents`)).status).toBe(401)

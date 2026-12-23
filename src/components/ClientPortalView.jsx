@@ -4,11 +4,10 @@ import {
   FileText, FolderKanban, LogOut, Menu, ShieldCheck, User,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import brandLogo from '../assets/tejaskp-logo.jpg'
+import { formatPortalSmartDate } from '../utils/dateFormat'
 
-const dateLabel = (value) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(value))
-}
+const dateLabel = (value) => formatPortalSmartDate(value)
 
 export function ClientPortalView({ portalData, currentUser, loading, onRefresh, onLogout, notify }) {
   const [tab, setTab] = useState('Overview')
@@ -49,8 +48,10 @@ export function ClientPortalView({ portalData, currentUser, loading, onRefresh, 
       {mobileNav && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
       <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}>
         <div className="brand">
-          <div className="brand-mark"><span /></div>
-          <span className="brand-name">northstar<span className="brand-dot">.</span></span>
+          <div className="workspace-icon workspace-icon-brand">
+            <img src={brandLogo} alt="TEJASKP AI SOFTWARE logo" className="brand-logo-img" />
+          </div>
+          <span className="brand-name">TEJASKP AI SOFTWARE</span>
         </div>
 
         <div className="workspace-switch">
@@ -151,7 +152,7 @@ export function ClientPortalView({ portalData, currentUser, loading, onRefresh, 
                       </div>
                     </div>
                     <div style={{ padding: '0 18px 16px' }}>
-                      {updates.length ? updates.slice(0, 8).map((u) => {
+                      {updates.length ? updates.map((u) => {
                         const proj = projects.find((p) => p.id === u.project_id)
                         return (
                           <div className="client-project-row" key={u.id}>

@@ -5,16 +5,22 @@ import {
   Flag, Mail, ShieldCheck, UserPlus, Users,
 } from 'lucide-react'
 import { api, downloadReportFile } from '../lib/api'
+import { formatPortalSmartDate } from '../utils/dateFormat'
 
-const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June']
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+]
 
-const dateLabel = (value) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(value))
-}
+const YEAR_OPTIONS = [2024, 2025, 2026, 2027, 2028]
+
+const dateLabel = (value) => formatPortalSmartDate(value)
 
 export function ArchivesPage({ clients, projects, users, notify }) {
-  const [monthIdx, setMonthIdx] = useState(5) // 0=Jan .. 5=Jun
+  const [year, setYear] = useState(2026)
+  const [monthIdx, setMonthIdx] = useState('all') // 'all' or 0..11
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
   const [clientId, setClientId] = useState('')
   const [employeeId, setEmployeeId] = useState('')
   const [projectId, setProjectId] = useState('')
@@ -25,7 +31,10 @@ export function ArchivesPage({ clients, projects, users, notify }) {
     let active = true
     setLoading(true)
     api.getMonthlyReport({
-      month: monthIdx + 1,
+      year,
+      month: startDate || endDate || monthIdx === 'all' ? 'all' : Number(monthIdx) + 1,
+      start_date: startDate || undefined,
+      end_date: endDate || undefined,
       client_id: clientId,
       employee_id: employeeId,
       project_id: projectId,
@@ -34,21 +43,59 @@ export function ArchivesPage({ clients, projects, users, notify }) {
       .catch((err) => notify(err.message))
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
-  }, [monthIdx, clientId, employeeId, projectId])
+  }, [year, monthIdx, startDate, endDate, clientId, employeeId, projectId])
 
   const selected = data?.selected
   const stats = selected?.stats || {}
   const records = selected?.records || {}
+  const isCustomOrAll = Boolean(startDate || endDate || monthIdx === 'all')
+  const periodTitle = selected?.month_name || (monthIdx === 'all' ? `Full Year ${year} (All Records)` : `${MONTH_NAMES[monthIdx]} ${year}`)
 
   return (
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">HISTORICAL RECORDS · JAN 1 – JUN 30, 2026</div>
+          <div className="eyebrow">HISTORICAL &amp; ADJUSTABLE ARCHIVES · ALL DATES</div>
           <h1>Monthly archives</h1>
-          <p>Explore monthly client onboarding, communications, project delivery, and follow-ups.</p>
+          <p>Explore client onboarding, communications, project delivery, and follow-ups across any month or custom date range.</p>
         </div>
-        <div className="heading-actions">
+        <div className="heading-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <select
+            className="filter-select"
+            value={year}
+            onChange={(e) => setYear(Number(e.target.value))}
+            aria-label="Select archive year"
+          >
+            {YEAR_OPTIONS.map((y) => <option key={y} value={y}>{y}</option>)}
+          </select>
+          <input
+            type="date"
+            className="filter-select"
+            value={startDate}
+            onChange={(e) => setStartDate(e.target.value)}
+            aria-label="Archive start date"
+            title="Start date"
+          />
+          <input
+            type="date"
+            className="filter-select"
+            value={endDate}
+            onChange={(e) => setEndDate(e.target.value)}
+            aria-label="Archive end date"
+            title="End date"
+          />
+          {(startDate || endDate) && (
+            <button
+              type="button"
+              className="button button-secondary btn-xs"
+              onClick={() => {
+                setStartDate('')
+                setEndDate('')
+              }}
+            >
+              Clear Dates
+            </button>
+          )}
           <select className="filter-select" value={clientId} onChange={(e) => setClientId(e.target.value)} aria-label="Filter archive by client">
             <option value="">All clients</option>
             {clients.map((c) => <option key={c.id} value={c.id}>{c.company_name}</option>)}
@@ -66,42 +113,68 @@ export function ArchivesPage({ clients, projects, users, notify }) {
 
       <div className="archive-layout">
         <aside className="panel month-nav">
-          <div className="folder-heading">2026 ARCHIVE</div>
+          <div className="folder-heading">{year} ARCHIVE</div>
+          <button
+            className={`month-nav-item ${monthIdx === 'all' && !startDate && !endDate ? 'month-selected' : ''}`}
+            onClick={() => {
+              setStartDate('')
+              setEndDate('')
+              setMonthIdx('all')
+            }}
+          >
+            <span className="month-abbr">ALL</span>
+            <span>All Records ({year})</span>
+            {monthIdx === 'all' && !startDate && !endDate && <ChevronRight size={15} />}
+          </button>
           {MONTH_NAMES.map((name, index) => (
             <button
               key={name}
-              className={`month-nav-item ${monthIdx === index ? 'month-selected' : ''}`}
-              onClick={() => setMonthIdx(index)}
+              className={`month-nav-item ${!startDate && !endDate && monthIdx === index ? 'month-selected' : ''}`}
+              onClick={() => {
+                setStartDate('')
+                setEndDate('')
+                setMonthIdx(index)
+              }}
             >
               <span className="month-abbr">{name.slice(0, 3)}</span>
-              <span>{name} 2026</span>
-              {monthIdx === index && <ChevronRight size={15} />}
+              <span>{name} {year}</span>
+              {!startDate && !endDate && monthIdx === index && <ChevronRight size={15} />}
             </button>
           ))}
           <div className="archive-lock">
             <ShieldCheck size={16} />
-            <span>Historical records<small>Jan – Jun 2026</small></span>
+            <span>Flexible timeline<small>Jan – Dec {year} &amp; custom dates</small></span>
           </div>
         </aside>
 
         <div className="archive-content">
           <div className="archive-month-header">
             <div>
-              <span>MONTHLY OVERVIEW · 2026</span>
-              <h2>{MONTH_NAMES[monthIdx]} 2026</h2>
+              <span>ARCHIVE OVERVIEW · {year}</span>
+              <h2>{periodTitle}</h2>
             </div>
             <div>
-              <button className="icon-button" aria-label="Previous month" onClick={() => setMonthIdx(Math.max(0, monthIdx - 1))} disabled={monthIdx === 0}>
+              <button
+                className="icon-button"
+                aria-label="Previous month"
+                onClick={() => setMonthIdx(monthIdx === 'all' ? 11 : Math.max(0, Number(monthIdx) - 1))}
+                disabled={isCustomOrAll && monthIdx !== 'all'}
+              >
                 <ChevronLeft size={17} />
               </button>
-              <button className="icon-button" aria-label="Next month" onClick={() => setMonthIdx(Math.min(5, monthIdx + 1))} disabled={monthIdx === 5}>
+              <button
+                className="icon-button"
+                aria-label="Next month"
+                onClick={() => setMonthIdx(monthIdx === 'all' ? 0 : Math.min(11, Number(monthIdx) + 1))}
+                disabled={isCustomOrAll && monthIdx !== 'all'}
+              >
                 <ChevronRight size={17} />
               </button>
             </div>
           </div>
 
           {loading && !selected ? (
-            <div className="panel empty-state">Loading {MONTH_NAMES[monthIdx]} 2026 archive...</div>
+            <div className="panel empty-state">Loading {periodTitle} archive...</div>
           ) : (
             <>
               <div className="archive-stat-grid">
@@ -127,7 +200,7 @@ export function ArchivesPage({ clients, projects, users, notify }) {
                   <div className="panel-heading">
                     <div>
                       <h2>New clients ({(records.clients || []).length})</h2>
-                      <p>Onboarded during {MONTH_NAMES[monthIdx]} 2026</p>
+                      <p>Onboarded in {periodTitle}</p>
                     </div>
                   </div>
                   {(records.clients || []).length ? records.clients.map((c) => (
@@ -138,14 +211,14 @@ export function ArchivesPage({ clients, projects, users, notify }) {
                         <span>{c.name} · {dateLabel(c.date_added)}</span>
                       </div>
                     </div>
-                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No new clients in this month.</p>}
+                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No new clients in this period.</p>}
                 </section>
 
                 <section className="panel archive-records">
                   <div className="panel-heading">
                     <div>
                       <h2>Projects assigned ({(records.projects || []).length})</h2>
-                      <p>Assigned in {MONTH_NAMES[monthIdx]} 2026</p>
+                      <p>Assigned in {periodTitle}</p>
                     </div>
                   </div>
                   {(records.projects || []).length ? records.projects.map((p) => (
@@ -156,14 +229,14 @@ export function ArchivesPage({ clients, projects, users, notify }) {
                         <span>{p.client?.company_name} · {p.status} · {dateLabel(p.assigned_date)}</span>
                       </div>
                     </div>
-                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No projects assigned in this month.</p>}
+                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No projects assigned in this period.</p>}
                 </section>
 
                 <section className="panel archive-records">
                   <div className="panel-heading">
                     <div>
                       <h2>Communications ({(records.communications || []).length})</h2>
-                      <p>Logged in {MONTH_NAMES[monthIdx]} 2026</p>
+                      <p>Logged in {periodTitle}</p>
                     </div>
                   </div>
                   {(records.communications || []).length ? records.communications.map((cm) => (
@@ -174,14 +247,14 @@ export function ArchivesPage({ clients, projects, users, notify }) {
                         <span>{cm.client?.company_name} · {cm.communication_type} · {dateLabel(cm.occurred_at)}</span>
                       </div>
                     </div>
-                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No communications logged in this month.</p>}
+                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No communications logged in this period.</p>}
                 </section>
 
                 <section className="panel archive-records">
                   <div className="panel-heading">
                     <div>
                       <h2>Follow-up activities ({(records.follow_ups || []).length})</h2>
-                      <p>Scheduled for {MONTH_NAMES[monthIdx]} 2026</p>
+                      <p>Scheduled for {periodTitle}</p>
                     </div>
                   </div>
                   {(records.follow_ups || []).length ? records.follow_ups.map((fu) => (
@@ -192,7 +265,7 @@ export function ArchivesPage({ clients, projects, users, notify }) {
                         <span>{fu.client?.company_name} · {fu.status} · Due {dateLabel(fu.due_date)}</span>
                       </div>
                     </div>
-                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No follow-up activities in this month.</p>}
+                  )) : <p className="muted-empty" style={{ padding: '12px 15px' }}>No follow-up activities in this period.</p>}
                 </section>
               </div>
             </>
@@ -209,20 +282,26 @@ const REPORT_DEFS = [
   { id: 'project_assignment', title: 'Project Assignment Report', desc: 'Assignments, owners, priorities, categories, and project deadlines.', icon: Activity },
   { id: 'project_completion', title: 'Project Completion Report', desc: 'Completed and delivered projects with delivery dates and links.', icon: CheckCheck },
   { id: 'client_wise_project', title: 'Client-wise Project Report', desc: 'Project count breakdown (total, completed, ongoing, pending) per client.', icon: BriefcaseBusiness },
-  { id: 'monthly_activity', title: 'Monthly Activity Report', desc: 'Month-by-month breakdown for January through June 2026.', icon: CalendarDays },
+  { id: 'monthly_activity', title: 'Monthly Activity Report', desc: 'Full 12-month breakdown across your selected year or custom date range.', icon: CalendarDays },
   { id: 'follow_up_report', title: 'Follow-up Report', desc: 'Upcoming, overdue, and completed client follow-up reminders.', icon: Clock3 },
-  { id: 'jan_jun_summary', title: 'January–June 2026 Summary', desc: 'Consolidated six-month historical executive summary.', icon: BarChart3 },
+  { id: 'jan_jun_summary', title: 'Executive Period Summary', desc: 'Consolidated summary for any selected year or custom date range.', icon: BarChart3 },
 ]
 
 export function ReportsPage({ notify }) {
   const [exporting, setExporting] = useState('')
   const [previewClients, setPreviewClients] = useState(null)
+  const [year, setYear] = useState(2026)
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
 
   useEffect(() => {
-    api.getClientReport()
+    api.getClientReport({
+      start_date: startDate || undefined,
+      end_date: endDate || undefined,
+    })
       .then((res) => setPreviewClients(res.report || []))
       .catch(() => {})
-  }, [])
+  }, [startDate, endDate])
 
   const handleExport = async (reportType, format) => {
     const key = `${reportType}:${format}`
@@ -232,6 +311,11 @@ export function ReportsPage({ notify }) {
         reportType,
         format,
         filename: `${reportType}-${new Date().toISOString().slice(0, 10)}.${format}`,
+        params: {
+          year,
+          start_date: startDate || undefined,
+          end_date: endDate || undefined,
+        },
       })
       notify(`Exported ${reportType} as ${format.toUpperCase()}`)
     } catch (err) {
@@ -245,16 +329,52 @@ export function ReportsPage({ notify }) {
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">INSIGHTS & EXPORTS</div>
+          <div className="eyebrow">INSIGHTS &amp; EXPORTS</div>
           <h1>Reports</h1>
-          <p>Generate business reports and export directly to Excel (.xlsx), PDF (.pdf), or CSV (.csv).</p>
+          <p>Generate business reports across any date range and export directly to Excel (.xlsx), PDF (.pdf), or CSV (.csv).</p>
+        </div>
+        <div className="heading-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <select
+            className="filter-select"
+            value={year}
+            onChange={(e) => setYear(Number(e.target.value))}
+            aria-label="Report year"
+          >
+            {YEAR_OPTIONS.map((y) => <option key={y} value={y}>{y}</option>)}
+          </select>
+          <input
+            type="date"
+            className="filter-select"
+            value={startDate}
+            onChange={(e) => setStartDate(e.target.value)}
+            aria-label="Report start date"
+          />
+          <input
+            type="date"
+            className="filter-select"
+            value={endDate}
+            onChange={(e) => setEndDate(e.target.value)}
+            aria-label="Report end date"
+          />
+          {(startDate || endDate) && (
+            <button
+              type="button"
+              className="button button-secondary btn-xs"
+              onClick={() => {
+                setStartDate('')
+                setEndDate('')
+              }}
+            >
+              Clear Dates
+            </button>
+          )}
         </div>
       </div>
 
       <div className="report-summary panel">
         <div className="report-summary-icon"><BarChart3 size={21} /></div>
         <div>
-          <h2>January–June 2026 Executive Summary</h2>
+          <h2>Executive Summary ({startDate || endDate ? `${startDate || 'Start'} to ${endDate || 'Present'}` : `Full Year ${year}`})</h2>
           <p>Consolidated roll-up of clients, communications, project assignments, completions, and follow-ups.</p>
         </div>
         <div className="export-btn-group">
@@ -292,8 +412,8 @@ export function ReportsPage({ notify }) {
         <section className="panel table-panel" style={{ marginTop: 14 }}>
           <div className="table-heading">
             <div>
-              <h2>Live client-wise project & communication preview</h2>
-              <span>{previewClients.length} clients</span>
+              <h2>Live client-wise project &amp; communication preview</h2>
+              <span>{previewClients.length} clients (all matching records)</span>
             </div>
           </div>
           <div className="table-scroll">
@@ -303,6 +423,7 @@ export function ReportsPage({ notify }) {
                   <th>CLIENT ID</th>
                   <th>COMPANY</th>
                   <th>STATUS</th>
+                  <th>ADDED</th>
                   <th>TOTAL PROJECTS</th>
                   <th>COMPLETED</th>
                   <th>ONGOING</th>
@@ -312,11 +433,12 @@ export function ReportsPage({ notify }) {
                 </tr>
               </thead>
               <tbody>
-                {previewClients.slice(0, 10).map((row) => (
+                {previewClients.map((row) => (
                   <tr key={row.id}>
                     <td>{row.client_code}</td>
                     <td><strong>{row.company_name}</strong> {row.is_demo && <span className="demo-badge">DEMO</span>}</td>
                     <td>{row.status}</td>
+                    <td>{dateLabel(row.date_added)}</td>
                     <td>{row.total_projects}</td>
                     <td>{row.completed_projects}</td>
                     <td>{row.ongoing_projects}</td>

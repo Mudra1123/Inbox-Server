@@ -18,7 +18,7 @@ export function buildCsvBuffer({ columns, rows }) {
 
 export async function buildXlsxBuffer({ title, columns, rows }) {
   const workbook = new ExcelJS.Workbook()
-  workbook.creator = 'Northstar Company Inbox & CRM Portal'
+  workbook.creator = 'TEJASKP AI SOFTWARE Company Inbox & CRM Portal'
   workbook.created = new Date()
 
   const sheet = workbook.addWorksheet(title.slice(0, 31) || 'Report')

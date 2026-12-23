@@ -2,11 +2,20 @@ import express from 'express'
 import { asyncHandler, HttpError, mapSupabaseError } from '../utils/errors.js'
 import { logActivity } from '../utils/activity.js'
 import { communicationCreateSchema, communicationUpdateSchema, validateBody } from '../utils/validation.js'
+import { assertValidInternalAssignee } from '../utils/assignees.js'
 import { canUserAccessClient } from './clients.js'
 import { canAccessProjectDocuments } from './projects.js'
 
 function canUserAccessCommunication(user, comm) {
-  return Boolean(user && user.is_active && comm)
+  if (!user || !user.is_active || !comm) return false
+  if (user.role === 'admin') return true
+  if (user.role !== 'employee') return false
+  // Reassigned client revokes access immediately so confidential client notes never leak
+  if (comm.client && !canUserAccessClient(user, comm.client)) return false
+  if (comm.employee_id === user.id) return true
+  if (comm.client && canUserAccessClient(user, comm.client)) return true
+  if (comm.project && canAccessProjectDocuments(user, comm.project)) return true
+  return false
 }
 
 export function createCommunicationsRouter({ getDb, requireAuth }) {
@@ -73,10 +82,29 @@ export function createCommunicationsRouter({ getDb, requireAuth }) {
       .eq('id', parsed.data.client_id)
       .single()
     if (clientErr) throw mapSupabaseError(clientErr, 'Client not found')
+    if (!canUserAccessClient(req.user, targetClient)) {
+      throw new HttpError(403, 'You are not authorized to log communications for this client.')
+    }
+
+    if (parsed.data.project_id) {
+      const { data: targetProj, error: projErr } = await db
+        .from('projects')
+        .select('id, assigned_employee_id, created_by, client:clients(id, assigned_employee_id)')
+        .eq('id', parsed.data.project_id)
+        .single()
+      if (projErr) throw mapSupabaseError(projErr, 'Project not found')
+      if (!canAccessProjectDocuments(req.user, targetProj)) {
+        throw new HttpError(403, 'You are not authorized to log communications for this project.')
+      }
+    }
+
+    if (req.user.role !== 'admin' && parsed.data.employee_id && parsed.data.employee_id !== req.user.id) {
+      throw new HttpError(403, 'Employees cannot log communications on behalf of another team member.')
+    }
 
     const payload = {
       ...parsed.data,
-      employee_id: parsed.data.employee_id || req.user.id,
+      employee_id: req.user.role === 'admin' ? (parsed.data.employee_id || req.user.id) : req.user.id,
       occurred_at: parsed.data.occurred_at || new Date().toISOString(),
     }
 
@@ -143,9 +171,49 @@ export function createCommunicationsRouter({ getDb, requireAuth }) {
       throw new HttpError(403, 'You are not authorized to modify this communication log.')
     }
 
+    if (req.user.role !== 'admin') {
+      if ('client_id' in parsed.data && parsed.data.client_id && parsed.data.client_id !== existing.client_id) {
+        throw new HttpError(403, 'Employees cannot move communication logs to another client.')
+      }
+      if ('project_id' in parsed.data && parsed.data.project_id !== undefined && parsed.data.project_id !== existing.project_id) {
+        throw new HttpError(403, 'Employees cannot change the project on a communication log.')
+      }
+      if ('employee_id' in parsed.data && parsed.data.employee_id && parsed.data.employee_id !== existing.employee_id) {
+        throw new HttpError(403, 'Employees cannot reassign communication logs to another team member.')
+      }
+    } else {
+      if ('client_id' in parsed.data && parsed.data.client_id && parsed.data.client_id !== existing.client_id) {
+        const { data: targetClient, error: clientErr } = await db
+          .from('clients')
+          .select('id')
+          .eq('id', parsed.data.client_id)
+          .single()
+        if (clientErr || !targetClient) throw mapSupabaseError(clientErr, 'Target client not found')
+      }
+      if ('project_id' in parsed.data && parsed.data.project_id && parsed.data.project_id !== existing.project_id) {
+        const { data: targetProj, error: projErr } = await db
+          .from('projects')
+          .select('id')
+          .eq('id', parsed.data.project_id)
+          .single()
+        if (projErr || !targetProj) throw mapSupabaseError(projErr, 'Target project not found')
+      }
+      if ('employee_id' in parsed.data && parsed.data.employee_id) {
+        await assertValidInternalAssignee(db, parsed.data.employee_id)
+      }
+    }
+
+    const updatePatch = { ...parsed.data }
+    if (req.user.role !== 'admin') {
+      delete updatePatch.client_id
+      delete updatePatch.project_id
+      delete updatePatch.employee_id
+      delete updatePatch.is_demo
+    }
+
     const { data, error } = await db
       .from('communication_logs')
-      .update(parsed.data)
+      .update(updatePatch)
       .eq('id', req.params.id)
       .select(`
         *,

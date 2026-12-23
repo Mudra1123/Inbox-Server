@@ -3,6 +3,7 @@ import {
   AlertTriangle, CheckCircle2, Clock3, HardDrive, Link2, Mail, RefreshCw, ShieldCheck, Unlink,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { formatPortalDateTime } from '../utils/dateFormat'
 
 function formatBytes(bytes) {
   const b = Number(bytes || 0)
@@ -335,7 +336,7 @@ export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, 
             <span
               style={{
                 width: `${Math.max(storage.percent_used, storage.used_bytes > 0 ? 2 : 0)}%`,
-                background: storage.percent_used > 90 ? '#c0564b' : '#4d68c4',
+                background: storage.percent_used > 90 ? '#dc2626' : '#2563eb',
               }}
             />
           </div>
@@ -401,13 +402,13 @@ export function GmailIntegrationPanel({ gmailStatus, callbackNotice, onRefresh, 
               </tr>
             </thead>
             <tbody>
-              {syncHistory.slice(0, 5).map((run) => {
+              {syncHistory.map((run) => {
                 const isFailed = run.status === 'failed'
                 const hasMorePages = run.status === 'completed' && Boolean(run.next_page_token)
                 const canResumeOrRetry = !busy && (status === 'Connected' || status === 'Error')
                 return (
                   <tr key={run.id}>
-                    <td>{new Date(run.started_at).toLocaleString('en-CA')}</td>
+                    <td>{formatPortalDateTime(run.started_at)}</td>
                     <td>{run.date_from || '—'} → {run.date_to || '—'}</td>
                     <td>
                       <span className={`status-pill ${run.status === 'completed' ? 'status-complete' : isFailed ? 'status-hold' : 'status-progress'}`}>

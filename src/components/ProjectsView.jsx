@@ -4,6 +4,7 @@ import {
   Link2, Plus, Search, ShieldCheck, Trash2, Upload, X,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { formatPortalSmartDate, matchesDateRange } from '../utils/dateFormat'
 
 const PROJECT_STATUSES = [
   'New',
@@ -32,21 +33,23 @@ const statusClass = {
   New: 'status-assigned',
 }
 
-const dateLabel = (value, options = { month: 'short', day: 'numeric', year: 'numeric' }) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', options).format(new Date(value))
-}
+const dateLabel = (value) => formatPortalSmartDate(value)
 
 export function ProjectsPage({ projects, clients, users, conversations, currentUser, query, onRefresh, notify }) {
   const [view, setView] = useState('Table')
   const [statusFilter, setStatusFilter] = useState('All projects')
   const [priorityFilter, setPriorityFilter] = useState('All')
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
   const [selectedProjectId, setSelectedProjectId] = useState(null)
   const [modalProject, setModalProject] = useState(null)
 
   const filtered = projects.filter((p) => {
     if (statusFilter !== 'All projects' && p.status !== statusFilter) return false
     if (priorityFilter !== 'All' && p.priority !== priorityFilter) return false
+    if ((startDate || endDate) && !matchesDateRange(p.deadline || p.assigned_date || p.start_date || p.created_at, startDate, endDate)) {
+      return false
+    }
     if (query.trim()) {
       const hay = [
         p.project_code,
@@ -106,6 +109,32 @@ export function ProjectsPage({ projects, clients, users, conversations, currentU
               <option value="All">All priorities</option>
               {PROJECT_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
             </select>
+            <input
+              type="date"
+              aria-label="Project filter start date"
+              className="filter-select"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+            />
+            <input
+              type="date"
+              aria-label="Project filter end date"
+              className="filter-select"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+            />
+            {(startDate || endDate) && (
+              <button
+                type="button"
+                className="button button-secondary btn-xs"
+                onClick={() => {
+                  setStartDate('')
+                  setEndDate('')
+                }}
+              >
+                All Dates
+              </button>
+            )}
             <div className="view-switch">
               <button className={view === 'Table' ? 'view-selected' : ''} onClick={() => setView('Table')}>Table</button>
               <button className={view === 'Cards' ? 'view-selected' : ''} onClick={() => setView('Cards')}>Cards</button>
@@ -359,7 +388,9 @@ function ProjectDetailDrawer({ projectId, conversations, currentUser, onClose, o
             {p && (
               <>
                 <button className="button button-secondary btn-xs" onClick={() => onEdit(p)}><Edit3 size={13} /> Edit</button>
-                <button className="button button-secondary btn-xs text-danger" onClick={handleDelete}><Trash2 size={13} /></button>
+                {currentUser?.role === 'admin' && (
+                  <button className="button button-secondary btn-xs text-danger" onClick={handleDelete}><Trash2 size={13} /></button>
+                )}
               </>
             )}
             <button className="icon-button" onClick={onClose}><X size={18} /></button>
@@ -497,6 +528,7 @@ function ProjectDetailDrawer({ projectId, conversations, currentUser, onClose, o
 
 function ProjectFormModal({ initial, clients, users, currentUser, onClose, onSaved, notify }) {
   const isEdit = Boolean(initial?.id)
+  const isAdmin = currentUser?.role === 'admin'
   const [form, setForm] = useState({
     name: initial?.name || '',
     client_id: initial?.client_id || clients[0]?.id || '',
@@ -507,11 +539,9 @@ function ProjectFormModal({ initial, clients, users, currentUser, onClose, onSav
     deadline: initial?.deadline || '',
     delivery_date: initial?.delivery_date || '',
     priority: initial?.priority || 'Normal',
-    assigned_employee_id:
-      initial?.assigned_employee_id ||
-      users[0]?.id ||
-      currentUser?.id ||
-      '',
+    assigned_employee_id: isAdmin
+      ? (initial?.assigned_employee_id || users[0]?.id || currentUser?.id || '')
+      : (initial?.assigned_employee_id || currentUser?.id || ''),
     amount: initial?.amount ?? '',
     status: initial?.status || 'New',
     progress: initial?.progress ?? 0,
@@ -556,15 +586,15 @@ function ProjectFormModal({ initial, clients, users, currentUser, onClose, onSav
         <div className="form-grid">
           <label className="form-full">Project name *<input required value={form.name} onChange={update('name')} placeholder="e.g. Brand identity & portal launch" /></label>
           <label>Client *
-            <select required value={form.client_id} onChange={update('client_id')}>
+            <select required value={form.client_id} onChange={update('client_id')} disabled={!isAdmin && isEdit}>
               <option value="" disabled>Select client...</option>
               {clients.map((c) => <option key={c.id} value={c.id}>{c.company_name} ({c.name})</option>)}
             </select>
           </label>
           <label>Category<input value={form.category} onChange={update('category')} placeholder="Branding, Web Design, Consulting..." /></label>
           <label>Assigned employee
-            <select value={form.assigned_employee_id} onChange={update('assigned_employee_id')}>
-              <option value="">Unassigned</option>
+            <select value={form.assigned_employee_id} onChange={update('assigned_employee_id')} disabled={!isAdmin}>
+              {isAdmin && <option value="">Unassigned</option>}
               {users.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
             </select>
           </label>

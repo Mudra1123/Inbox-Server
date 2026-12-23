@@ -1,440 +1,862 @@
+import { useMemo, useState } from 'react'
 import {
-  Activity, AlertTriangle, BellRing, BriefcaseBusiness, CalendarDays, CheckCheck, Clock3,
-  Inbox, Mail, Paperclip, Plus, TrendingUp, UserPlus, Users,
+  AlertCircle, AlertTriangle, ArrowRight, BarChart3, BriefcaseBusiness,
+  CalendarDays, Check, CheckCircle2, Clock3, HardDrive, Inbox, Mail, Plus, Send, Users,
 } from 'lucide-react'
-import { GmailIntegrationPanel } from './GmailIntegrationPanel'
-import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer,
-  Tooltip, XAxis, YAxis,
-} from 'recharts'
+import { buildDashboardMetrics } from '../data/mailDashboardMetrics'
+import { matchesDateRange, formatPortalSmartDate } from '../utils/dateFormat'
+import { formatMailBytes } from './mail/mailUtils'
 
-const dateLabel = (value, options = { month: 'short', day: 'numeric' }) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', options).format(new Date(value))
-}
-
-export function DashboardView({ data, user, gmailStatus, gmailCallbackNotice, loading, onOpenPage, onNewProject, onCompleteFollowUp, onRefreshGmail, notify }) {
-  const k = data?.kpis || {}
-  const charts = data?.charts || {}
-  const lists = data?.lists || {}
-
-  const kpiCards = [
-    { label: 'Total clients', value: k.total_clients ?? 0, sub: `${k.active_clients ?? 0} active`, icon: Users, tone: 'blue' },
-    { label: 'Total leads', value: k.total_leads ?? 0, sub: `${k.lead_conversion_rate ?? 0}% conversion rate`, icon: UserPlus, tone: 'violet' },
-    { label: 'Active clients', value: k.active_clients ?? 0, sub: 'Canadian portfolio', icon: Activity, tone: 'green' },
-    { label: 'Total projects', value: k.total_projects ?? 0, sub: 'Jan–Jun 2026 & ongoing', icon: BriefcaseBusiness, tone: 'blue' },
-    { label: 'Completed', value: k.completed_projects ?? 0, sub: 'Completed or delivered', icon: CheckCheck, tone: 'green' },
-    { label: 'Ongoing', value: k.ongoing_projects ?? 0, sub: 'In progress / review', icon: TrendingUp, tone: 'violet' },
-    { label: 'Pending', value: k.pending_projects ?? 0, sub: 'New, assigned, on hold', icon: Clock3, tone: 'amber' },
-    { label: 'Total conversations', value: k.total_conversations ?? 0, sub: `${k.communication_logs_count ?? 0} logs · ${k.email_conversations ?? 0} threads`, icon: Mail, tone: 'blue' },
-    { label: 'Upcoming follow-ups', value: k.upcoming_follow_ups ?? 0, sub: `${k.overdue_follow_ups ?? 0} overdue`, icon: BellRing, tone: k.overdue_follow_ups > 0 ? 'amber' : 'green', attention: k.overdue_follow_ups > 0 },
-    { label: 'Imported emails', value: k.total_emails ?? 0, sub: `${k.unread_emails ?? 0} unread · ${k.incoming_emails ?? 0} in / ${k.outgoing_emails ?? 0} out`, icon: Inbox, tone: 'blue' },
-    { label: 'Unmatched emails', value: k.unmatched_emails ?? 0, sub: `${k.matched_emails ?? 0} matched to clients`, icon: AlertTriangle, tone: (k.unmatched_emails ?? 0) > 0 ? 'amber' : 'green', attention: (k.unmatched_emails ?? 0) > 0 },
-    { label: 'Email attachments', value: k.email_attachments_count ?? 0, sub: `${k.email_conversations ?? 0} email threads`, icon: Paperclip, tone: 'violet' },
-  ]
-
-  const completionTotal = (charts.project_completion_stats || []).reduce((acc, s) => acc + s.value, 0)
-  const completedCount = k.completed_projects ?? 0
-  const completionPct = completionTotal ? Math.round((completedCount / completionTotal) * 100) : 0
-  const emailMatchingStats = charts.email_matching_stats || []
-  const emailMatchTotal = (k.matched_emails ?? 0) + (k.unmatched_emails ?? 0)
-  const emailMatchPct = emailMatchTotal ? Math.round(((k.matched_emails ?? 0) / emailMatchTotal) * 100) : 0
-
+function DashboardSkeleton() {
   return (
-    <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">COMPANY INBOX & CRM PORTAL</div>
-          <h1>Welcome back, {user?.full_name?.split(' ')[0] || 'Team'}</h1>
-          <p>Overview of clients, leads, projects, communications, and scheduled follow-ups.</p>
+    <div className="dk-skeleton-stack" aria-busy="true" aria-label="Loading dashboard">
+      <div className="dk-card dk-kpi-strip-skel">
+        <div className="skeleton-block" style={{ height: 68 }} />
+      </div>
+      <div className="dk-ops-grid">
+        <div className="dk-card" style={{ padding: 20 }}>
+          <div className="skeleton-line skeleton-line-short" />
+          <div className="skeleton-block" style={{ height: 132, marginTop: 14 }} />
         </div>
-        <div className="heading-actions">
-          <button className="button button-secondary" onClick={() => onOpenPage('Monthly archives')}>
-            <CalendarDays size={15} /> Jan – Jun 2026 Archives
-          </button>
-          <button className="button button-primary" onClick={onNewProject}>
-            <Plus size={16} /> New project
-          </button>
+        <div className="dk-card" style={{ padding: 20 }}>
+          <div className="skeleton-line skeleton-line-short" />
+          <div className="skeleton-block" style={{ height: 132, marginTop: 14 }} />
         </div>
       </div>
+      <div className="dk-card" style={{ padding: 20 }}>
+        <div className="skeleton-line skeleton-line-med" />
+        <div className="skeleton-block" style={{ height: 220, marginTop: 16 }} />
+      </div>
+    </div>
+  )
+}
 
-      {loading && !data ? (
-        <div className="panel empty-state">Loading dashboard overview...</div>
-      ) : (
-        <>
-          <div className="kpi-grid kpi-grid-crm">
-            {kpiCards.map(({ label, value, sub, icon: Icon, tone, attention }) => (
-              <div className="kpi-card" key={label}>
-                <div className="kpi-top">
-                  <span>{label}</span>
-                  <div className={`kpi-icon kpi-${tone}`}><Icon size={17} /></div>
-                </div>
-                <div className="kpi-value">{value}</div>
-                <div className={`kpi-change ${attention ? 'change-attention' : ''}`}>
-                  <span className="change-mark">{attention ? '!' : '·'}</span>
-                  {sub}
-                </div>
-              </div>
-            ))}
-          </div>
+function formatDate(val) {
+  return formatPortalSmartDate(val)
+}
 
-          <GmailIntegrationPanel
-            gmailStatus={gmailStatus}
-            callbackNotice={gmailCallbackNotice}
-            onRefresh={onRefreshGmail}
-            notify={notify}
+function DashboardDateFilterBar({ startDate, endDate, onChangeStart, onChangeEnd, onClear }) {
+  return (
+    <div className="dk-card" style={{ padding: '10px 14px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: '#334155' }}>
+        <CalendarDays size={15} />
+        <span>Date Range</span>
+        <span style={{ fontWeight: 400, color: '#64748b' }}>
+          {startDate || endDate ? `${startDate || 'All'} to ${endDate || 'Present'}` : 'All dates (no record limit)'}
+        </span>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#475569' }}>
+          <span>From</span>
+          <input
+            type="date"
+            aria-label="Dashboard start date"
+            className="filter-select"
+            style={{ minWidth: 136 }}
+            value={startDate}
+            onChange={(e) => onChangeStart(e.target.value)}
           />
+        </label>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#475569' }}>
+          <span>To</span>
+          <input
+            type="date"
+            aria-label="Dashboard end date"
+            className="filter-select"
+            style={{ minWidth: 136 }}
+            value={endDate}
+            onChange={(e) => onChangeEnd(e.target.value)}
+          />
+        </label>
+        {(startDate || endDate) && (
+          <button type="button" className="button button-secondary btn-xs" onClick={onClear}>
+            All Dates
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
 
-          <div className="dashboard-charts">
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Monthly Gmail volume</h2>
-                  <p>Incoming vs outgoing emails · Jan – Jun 2026</p>
-                </div>
-              </div>
-              <div className="chart-legend">
-                <span><i className="legend-dot legend-blue" /> Incoming</span>
-                <span><i className="legend-dot legend-light" /> Outgoing</span>
-              </div>
-              <div className="chart-area">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={charts.monthly_email_volume || []} barGap={5} margin={{ top: 12, right: 4, left: -20, bottom: 0 }}>
-                    <CartesianGrid stroke="#eef1f5" vertical={false} />
-                    <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} dy={8} />
-                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} />
-                    <Tooltip contentStyle={{ border: '1px solid #e8ebf0', borderRadius: 10, fontSize: 12 }} />
-                    <Bar dataKey="incoming" fill="#5978d6" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="outgoing" fill="#3e9b77" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
+function EmployeeDashboard({
+  data,
+  user,
+  clients = [],
+  projects = [],
+  followUps = [],
+  mailOverview = null,
+  loading = false,
+  error = '',
+  onRetry,
+  onCompleteFollowUp,
+  onOpenPage,
+  onOpenMailManager,
+  startDate = '',
+  endDate = '',
+  onChangeStart,
+  onChangeEnd,
+  onClearDates,
+}) {
+  const showInitialSkeleton = loading && !data && projects.length === 0 && followUps.length === 0
+  if (showInitialSkeleton) {
+    return (
+      <div className="dk-dashboard">
+        <DashboardSkeleton />
+      </div>
+    )
+  }
 
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Email matching & status</h2>
-                  <p>Client matching & inbox coverage</p>
-                </div>
-                <button className="text-button" onClick={() => onOpenPage('Email inbox')}>Open inbox →</button>
+  const today = new Date().toISOString().slice(0, 10)
+  const kpis = data?.kpis || {}
+
+  const scopedClients = (startDate || endDate)
+    ? clients.filter((c) => matchesDateRange(c.date_added || c.created_at, startDate, endDate))
+    : clients
+  const scopedProjects = (startDate || endDate)
+    ? projects.filter((p) => matchesDateRange(p.assigned_date || p.start_date || p.deadline || p.created_at, startDate, endDate))
+    : projects
+  const scopedFollowUps = (startDate || endDate)
+    ? followUps.filter((f) => matchesDateRange(f.due_date || f.created_at, startDate, endDate))
+    : followUps
+
+  const assignedClientsCount = (startDate || endDate) ? scopedClients.length : (scopedClients.length || Number(kpis.total_clients || 0))
+  const activeProjects = scopedProjects.filter((p) => !['Completed', 'Delivered', 'Cancelled'].includes(p.status))
+  const completedProjects = scopedProjects.filter((p) => ['Completed', 'Delivered'].includes(p.status))
+
+  const pendingTasks = scopedFollowUps.filter((f) => f.status === 'Pending' && (!f.due_date || f.due_date >= today))
+  const overdueTasks = scopedFollowUps.filter((f) => f.status === 'Pending' && f.due_date && f.due_date < today)
+  const completedTasks = scopedFollowUps.filter((f) => f.status === 'Completed')
+  const meetingFollowUps = scopedFollowUps.filter(
+    (f) => f.status === 'Pending' && (f.item_type === 'meeting_follow_up' || /meeting/i.test(String(f.title || '')))
+  )
+
+  const mailbox = mailOverview?.mailbox || null
+  const storage = mailOverview?.storage || null
+  const unreadCompanyMail = Number(mailOverview?.counts?.InboxUnread || 0)
+  const quotaPct = storage?.quota_bytes
+    ? Math.min(100, Math.round((Number(storage.used_bytes || 0) / Number(storage.quota_bytes)) * 100))
+    : 0
+
+  return (
+    <div className="dk-dashboard">
+      <DashboardDateFilterBar
+        startDate={startDate}
+        endDate={endDate}
+        onChangeStart={onChangeStart}
+        onChangeEnd={onChangeEnd}
+        onClear={onClearDates}
+      />
+      {error && (
+        <div className="cmail-alert-error" role="alert">
+          <AlertCircle size={15} style={{ flex: 'none' }} />
+          <span style={{ flex: 1 }}>Unable to refresh workspace metrics: {error}</span>
+          {onRetry && (
+            <button type="button" className="button button-secondary btn-xs" onClick={onRetry}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      <section className="dk-card dk-kpi-strip" aria-label="Employee workspace metrics">
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-purple" aria-hidden="true">
+            <Users size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">MY ASSIGNED CLIENTS</span>
+            <strong className="dk-metric tabular-nums">{assignedClientsCount}</strong>
+          </div>
+        </div>
+
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-emerald" aria-hidden="true">
+            <BriefcaseBusiness size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">MY ACTIVE PROJECTS</span>
+            <strong className="dk-metric tabular-nums">{activeProjects.length || Number(kpis.ongoing_projects || 0)}</strong>
+          </div>
+        </div>
+
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-amber" aria-hidden="true">
+            <Clock3 size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">PENDING / OVERDUE TASKS</span>
+            <strong className="dk-metric tabular-nums">
+              {pendingTasks.length + overdueTasks.length}
+              <small style={{ fontSize: 12, fontWeight: 500, marginLeft: 6, color: '#b45309' }}>
+                ({overdueTasks.length} overdue)
+              </small>
+            </strong>
+          </div>
+        </div>
+
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-emerald" aria-hidden="true">
+            <CheckCircle2 size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">COMPLETED TASKS</span>
+            <strong className="dk-metric tabular-nums">{completedTasks.length || Number(kpis.completed_follow_ups || 0)}</strong>
+          </div>
+        </div>
+      </section>
+
+      <section className="dk-ops-grid" aria-label="Employee mailbox and assigned projects">
+        <article className="dk-card dk-ops-card">
+          <div className="dk-ops-head">
+            <div className="dk-ops-title-wrap">
+              <span className="dk-ops-icon dk-tint-purple" aria-hidden="true">
+                <Mail size={16} />
+              </span>
+              <div>
+                <h2>My Company Mailbox</h2>
+                <p>{mailbox?.email_address || 'Personal @tejaskpai.com mailbox status'}</p>
               </div>
-              <div className="health-visual" style={{ marginTop: 14 }}>
-                <div className="donut-wrap">
-                  <ResponsiveContainer width={116} height={116}>
-                    <PieChart>
-                      <Pie
-                        data={emailMatchingStats.length ? emailMatchingStats : [{ name: 'None', value: 1, color: '#e9edf2' }]}
-                        dataKey="value"
-                        innerRadius={39}
-                        outerRadius={54}
-                        paddingAngle={3}
-                        stroke="none"
-                      >
-                        {(emailMatchingStats.length ? emailMatchingStats : [{ name: 'None', value: 1, color: '#e9edf2' }]).map((item) => (
-                          <Cell key={item.name} fill={item.color} />
-                        ))}
-                      </Pie>
-                    </PieChart>
-                  </ResponsiveContainer>
-                  <div className="donut-label">
-                    <strong>{emailMatchPct}%</strong>
-                    <span>matched</span>
-                  </div>
+            </div>
+            <button type="button" className="dk-link-btn" onClick={() => onOpenPage?.('Company Mail')}>
+              Open Mail <ArrowRight size={13} />
+            </button>
+          </div>
+
+          {mailbox ? (
+            <>
+              <div className="dk-stat-row">
+                <div className="dk-stat-item">
+                  <span className="dk-label">STATUS</span>
+                  <strong className="dk-text-emerald" style={{ textTransform: 'capitalize' }}>{mailbox.status}</strong>
                 </div>
-                <div className="health-legend">
-                  {emailMatchingStats.length ? (
-                    emailMatchingStats.map((item) => (
-                      <div key={item.name}>
-                        <i style={{ backgroundColor: item.color }} />
-                        {item.name}
-                        <strong>{item.value}</strong>
-                      </div>
-                    ))
-                  ) : (
-                    <div>No emails imported yet</div>
-                  )}
+                <div className="dk-stat-item">
+                  <span className="dk-label">UNREAD</span>
+                  <strong className="tabular-nums">{unreadCompanyMail}</strong>
+                </div>
+                <div className="dk-stat-item">
+                  <span className="dk-label">QUOTA USED</span>
+                  <strong className="tabular-nums">
+                    {formatMailBytes(storage?.used_bytes || 0)}
+                  </strong>
+                </div>
+              </div>
+              <div className="dk-util-block">
+                <div className="dk-util-row">
+                  <span className="dk-label">STORAGE CAPACITY</span>
+                  <strong className="tabular-nums">
+                    {formatMailBytes(storage?.used_bytes || 0)} / {formatMailBytes(storage?.quota_bytes || 5 * 1024 ** 3)}
+                  </strong>
+                </div>
+                <div className="dk-util-track" role="progressbar" aria-valuenow={quotaPct} aria-valuemin={0} aria-valuemax={100}>
+                  <div className="dk-util-fill dk-fill-purple" style={{ width: `${quotaPct}%` }} />
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="empty-state" style={{ padding: '18px 0' }}>
+              <HardDrive size={20} />
+              <strong>Mailbox not provisioned yet</strong>
+              <span>Ask your TEJASKP AI SOFTWARE administrator to provision your `@tejaskpai.com` mailbox.</span>
+            </div>
+          )}
+
+          <div className="dk-ops-foot">
+            <span className="dk-muted-foot">Signed in as {user?.full_name || 'Employee'}</span>
+            <button type="button" className="dk-btn dk-btn-purple" onClick={() => onOpenPage?.('Company Mail')}>
+              <Mail size={14} /> Company Mail
+            </button>
+          </div>
+        </article>
+
+        <article className="dk-card dk-ops-card">
+          <div className="dk-ops-head">
+            <div className="dk-ops-title-wrap">
+              <span className="dk-ops-icon dk-tint-emerald" aria-hidden="true">
+                <BriefcaseBusiness size={16} />
+              </span>
+              <div>
+                <h2>My Assigned Projects</h2>
+                <p>{scopedProjects.length} total ({completedProjects.length} completed)</p>
+              </div>
+            </div>
+            <button type="button" className="dk-link-btn" onClick={() => onOpenPage?.('Projects')}>
+              View Projects <ArrowRight size={13} />
+            </button>
+          </div>
+
+          {scopedProjects.length > 0 ? (
+            <div className="emp-project-list" style={{ marginTop: 8 }}>
+              {scopedProjects.map((proj) => (
+                <div key={proj.id} className="emp-project-item">
                   <div>
-                    <i style={{ backgroundColor: '#5978d6' }} />
-                    Unread messages
-                    <strong>{k.unread_emails ?? 0}</strong>
-                  </div>
-                  <div>
-                    <i style={{ backgroundColor: '#8066be' }} />
-                    Attachments
-                    <strong>{k.email_attachments_count ?? 0}</strong>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </div>
-
-          <div className="dashboard-charts">
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Monthly project assignments</h2>
-                  <p>Assigned vs completed projects · Jan – Jun 2026</p>
-                </div>
-              </div>
-              <div className="chart-legend">
-                <span><i className="legend-dot legend-blue" /> Assigned</span>
-                <span><i className="legend-dot legend-light" /> Completed</span>
-              </div>
-              <div className="chart-area">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={charts.monthly_project_assignments || []} barGap={5} margin={{ top: 12, right: 4, left: -20, bottom: 0 }}>
-                    <CartesianGrid stroke="#eef1f5" vertical={false} />
-                    <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} dy={8} />
-                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} />
-                    <Tooltip contentStyle={{ border: '1px solid #e8ebf0', borderRadius: 10, fontSize: 12 }} />
-                    <Bar dataKey="assigned" fill="#5978d6" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="completed" fill="#3e9b77" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Client growth</h2>
-                  <p>Cumulative Canadian client acquisition · Jan – Jun 2026</p>
-                </div>
-              </div>
-              <div className="chart-legend">
-                <span><i className="legend-dot legend-blue" /> Total clients</span>
-                <span><i className="legend-dot legend-light" /> New clients</span>
-              </div>
-              <div className="chart-area">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={charts.client_growth || []} margin={{ top: 8, right: 4, left: -20, bottom: 0 }}>
-                    <defs>
-                      <linearGradient id="clientGrowthFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#5978d6" stopOpacity={0.18} />
-                        <stop offset="100%" stopColor="#5978d6" stopOpacity={0} />
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid stroke="#eef1f5" vertical={false} />
-                    <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} dy={8} />
-                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 11 }} />
-                    <Tooltip contentStyle={{ border: '1px solid #e8ebf0', borderRadius: 10, fontSize: 12 }} />
-                    <Area type="monotone" dataKey="total_clients" stroke="#5978d6" strokeWidth={2.2} fill="url(#clientGrowthFill)" />
-                    <Area type="monotone" dataKey="new_clients" stroke="#3e9b77" strokeWidth={2} fill="transparent" />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-          </div>
-
-          <div className="dashboard-charts-three">
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Project completion statistics</h2>
-                  <p>Portfolio status breakdown</p>
-                </div>
-              </div>
-              <div className="health-visual" style={{ marginTop: 14 }}>
-                <div className="donut-wrap">
-                  <ResponsiveContainer width={116} height={116}>
-                    <PieChart>
-                      <Pie
-                        data={(charts.project_completion_stats || []).length ? charts.project_completion_stats : [{ name: 'None', value: 1, color: '#e9edf2' }]}
-                        dataKey="value"
-                        innerRadius={39}
-                        outerRadius={54}
-                        paddingAngle={3}
-                        stroke="none"
-                      >
-                        {((charts.project_completion_stats || []).length ? charts.project_completion_stats : [{ name: 'None', value: 1, color: '#e9edf2' }]).map((item) => (
-                          <Cell key={item.name} fill={item.color} />
-                        ))}
-                      </Pie>
-                    </PieChart>
-                  </ResponsiveContainer>
-                  <div className="donut-label">
-                    <strong>{completionPct}%</strong>
-                    <span>completed</span>
-                  </div>
-                </div>
-                <div className="health-legend">
-                  {(charts.project_completion_stats || []).length ? (
-                    charts.project_completion_stats.map((item) => (
-                      <div key={item.name}>
-                        <i style={{ backgroundColor: item.color }} />
-                        {item.name}
-                        <strong>{item.value}</strong>
-                      </div>
-                    ))
-                  ) : (
-                    <div>No projects recorded yet</div>
-                  )}
-                </div>
-              </div>
-            </section>
-
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Client-wise project distribution</h2>
-                  <p>Top clients by total projects</p>
-                </div>
-              </div>
-              <div className="chart-area" style={{ height: 185, marginTop: 10 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={charts.client_project_distribution || []} layout="vertical" margin={{ top: 4, right: 12, left: 10, bottom: 0 }}>
-                    <CartesianGrid stroke="#eef1f5" horizontal={false} />
-                    <XAxis type="number" allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 10 }} />
-                    <YAxis type="category" dataKey="client" width={90} axisLine={false} tickLine={false} tick={{ fill: '#546176', fontSize: 10 }} />
-                    <Tooltip contentStyle={{ border: '1px solid #e8ebf0', borderRadius: 10, fontSize: 12 }} />
-                    <Bar dataKey="total" fill="#5978d6" radius={[0, 4, 4, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="panel chart-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Lead conversion statistics</h2>
-                  <p>Pipeline stages ({k.lead_conversion_rate ?? 0}% converted)</p>
-                </div>
-              </div>
-              <div className="chart-area" style={{ height: 185, marginTop: 10 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={charts.lead_conversion_stats || []} margin={{ top: 6, right: 4, left: -24, bottom: 0 }}>
-                    <CartesianGrid stroke="#eef1f5" vertical={false} />
-                    <XAxis dataKey="stage" axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 9 }} />
-                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#9299a7', fontSize: 10 }} />
-                    <Tooltip contentStyle={{ border: '1px solid #e8ebf0', borderRadius: 10, fontSize: 12 }} />
-                    <Bar dataKey="count" fill="#8066be" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-          </div>
-
-          <div className="dashboard-bottom">
-            <section className="panel recent-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Follow-ups: Overdue & upcoming</h2>
-                  <p>Stay on top of scheduled client reminders</p>
-                </div>
-                <button className="text-button" onClick={() => onOpenPage('Follow-ups')}>Manage all →</button>
-              </div>
-
-              {(lists.overdue_follow_ups || []).length > 0 && (
-                <div className="overdue-callout">
-                  <AlertTriangle size={14} />
-                  <strong>{lists.overdue_follow_ups.length} overdue follow-up{lists.overdue_follow_ups.length > 1 ? 's' : ''} require attention</strong>
-                </div>
-              )}
-
-              <div className="recent-list">
-                {[...(lists.overdue_follow_ups || []).map((f) => ({ ...f, _overdue: true })), ...(lists.upcoming_follow_ups || [])]
-                  .slice(0, 6)
-                  .map((fu) => (
-                    <div className="followup-dash-row" key={fu.id}>
-                      <div className={`deadline-date ${fu._overdue ? 'text-danger' : ''}`}>
-                        {dateLabel(fu.due_date, { day: '2-digit', month: 'short' }).split(' ').reverse().join(' ')}
-                      </div>
-                      <div className="recent-copy">
-                        <div>
-                          <strong>{fu.title}</strong>
-                          <span className={`priority-pill ${fu._overdue ? 'pill-overdue' : 'pill-upcoming'}`}>
-                            {fu._overdue ? 'Overdue' : 'Upcoming'}
-                          </span>
-                        </div>
-                        <small>{fu.client?.company_name} · {fu.assigned_employee?.full_name || 'Unassigned'}</small>
-                      </div>
-                      <button className="button button-secondary btn-xs" onClick={() => onCompleteFollowUp(fu.id)}>
-                        Complete
-                      </button>
+                    <strong>{proj.name}</strong>
+                    <div style={{ fontSize: 12, color: '#6b7280' }}>
+                      {proj.client?.company_name || 'Assigned client'} · Due {formatDate(proj.deadline)}
                     </div>
-                  ))}
-                {(lists.overdue_follow_ups || []).length === 0 && (lists.upcoming_follow_ups || []).length === 0 && (
-                  <p className="muted-empty" style={{ padding: '14px 0' }}>No pending follow-ups scheduled.</p>
-                )}
-              </div>
-            </section>
-
-            <section className="panel project-side-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Upcoming project deadlines</h2>
-                  <p>Active deliverables & recent communications</p>
-                </div>
-                <button className="text-button" onClick={() => onOpenPage('Projects')}>All projects →</button>
-              </div>
-              {(lists.upcoming_deadlines || []).length ? (
-                lists.upcoming_deadlines.map((project) => (
-                  <div className="deadline-row" key={project.id}>
-                    <div className="deadline-date">
-                      {dateLabel(project.deadline, { day: '2-digit', month: 'short' }).split(' ').reverse().join(' ')}
-                    </div>
-                    <div className="deadline-info">
-                      <strong>{project.name}</strong>
-                      <span>{project.client?.company_name || '—'} · {project.status}</span>
-                    </div>
-                    <span className={`priority-pill priority-${String(project.priority || 'normal').toLowerCase()}`}>{project.priority}</span>
                   </div>
-                ))
-              ) : (
-                <p className="muted-empty" style={{ padding: '12px 0' }}>No upcoming deadlines.</p>
-              )}
-
-              <div className="deadlines-heading" style={{ marginTop: 12 }}>
-                <h3>Recent communication logs</h3>
-                <button className="text-button" onClick={() => onOpenPage('Communications')}>View all</button>
-              </div>
-              {(lists.recent_communications || []).slice(0, 3).map((cm) => (
-                <div className="deadline-row" key={cm.id}>
-                  <div className="deadline-date">{dateLabel(cm.occurred_at, { day: '2-digit', month: 'short' }).split(' ').reverse().join(' ')}</div>
-                  <div className="deadline-info">
-                    <strong>{cm.subject}</strong>
-                    <span>{cm.client?.company_name} · {cm.communication_type}</span>
-                  </div>
+                  <span className="status-pill status-progress">{proj.status}</span>
                 </div>
               ))}
-            </section>
+            </div>
+          ) : (
+            <div className="empty-state" style={{ padding: '18px 0' }}>
+              <BriefcaseBusiness size={20} />
+              <strong>No assigned projects yet</strong>
+              <span>Projects assigned to you will appear here automatically.</span>
+            </div>
+          )}
+        </article>
+      </section>
+
+      <section className="dk-ops-grid" aria-label="Tasks and meeting follow-ups">
+        <article className="dk-card dk-ops-card">
+          <div className="dk-ops-head">
+            <div className="dk-ops-title-wrap">
+              <span className="dk-ops-icon dk-tint-amber" aria-hidden="true">
+                <CalendarDays size={16} />
+              </span>
+              <div>
+                <h2>Upcoming Meeting Follow-ups &amp; Pending Tasks</h2>
+                <p>{overdueTasks.length} overdue · {pendingTasks.length} upcoming · {meetingFollowUps.length} meeting follow-up(s)</p>
+              </div>
+            </div>
+            <button type="button" className="dk-link-btn" onClick={() => onOpenPage?.('Follow-ups')}>
+              All Tasks <ArrowRight size={13} />
+            </button>
           </div>
 
-          <section className="panel recent-panel" style={{ marginTop: 14 }}>
-            <div className="panel-heading">
-              <div>
-                <h2>Recent imported emails</h2>
-                <p>Latest messages synchronized from the company Gmail account</p>
-              </div>
-              <button className="text-button" onClick={() => onOpenPage('Email inbox')}>View inbox →</button>
-            </div>
-            {(lists.recent_emails || []).length ? (
-              <div className="recent-list">
-                {lists.recent_emails.slice(0, 6).map((em) => (
-                  <div className="deadline-row" key={em.id}>
-                    <div className="deadline-date">
-                      {dateLabel(em.sent_at, { day: '2-digit', month: 'short' }).split(' ').reverse().join(' ')}
+          {overdueTasks.length + pendingTasks.length > 0 ? (
+            <div className="emp-project-list" style={{ marginTop: 8 }}>
+              {[...overdueTasks, ...pendingTasks].map((fu) => {
+                const isOverdue = Boolean(fu.due_date && fu.due_date < today)
+                return (
+                  <div key={fu.id} className="emp-project-item">
+                    <div>
+                      <strong>{fu.title}</strong>
+                      <div style={{ fontSize: 12, color: isOverdue ? '#dc2626' : '#6b7280' }}>
+                        {fu.client?.company_name || 'Client'} · Due {formatDate(fu.due_date)} {isOverdue ? '· Overdue' : ''}
+                      </div>
                     </div>
-                    <div className="deadline-info">
-                      <strong>{em.subject || '(No subject)'}</strong>
-                      <span>
-                        {em.from_name || em.from_email || 'Unknown sender'} · {em.client?.company_name || 'Unmatched'} · {em.direction === 'outgoing' ? 'Sent' : 'Inbox'}
-                      </span>
-                    </div>
-                    <span className={`priority-pill ${em.is_unread ? 'pill-upcoming' : ''}`}>
-                      {em.is_unread ? 'Unread' : em.is_matched ? 'Matched' : 'Unmatched'}
-                    </span>
+                    {onCompleteFollowUp && (
+                      <button
+                        type="button"
+                        className="button button-secondary btn-xs"
+                        onClick={() => onCompleteFollowUp(fu.id)}
+                      >
+                        <Check size={12} /> Complete
+                      </button>
+                    )}
                   </div>
-                ))}
-              </div>
-            ) : (
-              <p className="muted-empty" style={{ padding: '12px 0' }}>No imported emails recorded yet.</p>
-            )}
-          </section>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="empty-state" style={{ padding: '18px 0' }}>
+              <CheckCircle2 size={20} />
+              <strong>No pending tasks</strong>
+              <span>All assigned tasks and meeting follow-ups are up to date.</span>
+            </div>
+          )}
+        </article>
 
-        </>
+        <article className="dk-card dk-ops-card">
+          <div className="dk-ops-head">
+            <div className="dk-ops-title-wrap">
+              <span className="dk-ops-icon dk-tint-neutral" aria-hidden="true">
+                <Users size={16} />
+              </span>
+              <div>
+                <h2>My Assigned Clients &amp; Completed History</h2>
+                <p>{scopedClients.length} assigned client(s) · {completedTasks.length} completed task(s)</p>
+              </div>
+            </div>
+            <button type="button" className="dk-link-btn" onClick={() => onOpenPage?.('Leads')}>
+              Clients &amp; Leads <ArrowRight size={13} />
+            </button>
+          </div>
+
+          {scopedClients.length > 0 ? (
+            <div className="emp-project-list" style={{ marginTop: 8 }}>
+              {scopedClients.map((cl) => (
+                <div key={cl.id} className="emp-project-item">
+                  <div>
+                    <strong>{cl.company_name || cl.name}</strong>
+                    <div style={{ fontSize: 12, color: '#6b7280' }}>{cl.email}</div>
+                  </div>
+                  <span className="client-status client-active"><i />{cl.status}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-state" style={{ padding: '18px 0' }}>
+              <Users size={20} />
+              <strong>No assigned clients yet</strong>
+              <span>Assigned clients and completed task history stay scoped strictly to your account.</span>
+            </div>
+          )}
+        </article>
+      </section>
+    </div>
+  )
+}
+
+export function DashboardView({
+  data,
+  user = null,
+  users = [],
+  clients = [],
+  projects = [],
+  followUps = [],
+  mailOverview = null,
+  adminMailboxes = [],
+  gmailStatus = null,
+  loading = false,
+  error = '',
+  onRetry,
+  onCompleteFollowUp,
+  onOpenPage,
+  onOpenMailManager,
+  onDateFilterChange,
+}) {
+  const [chartTab, setChartTab] = useState('projects')
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
+
+  const metrics = useMemo(
+    () =>
+      buildDashboardMetrics({
+        data,
+        users,
+        clients,
+        projects,
+        mailOverview,
+        adminMailboxes,
+        gmailStatus,
+      }),
+    [data, users, clients, projects, mailOverview, adminMailboxes, gmailStatus]
+  )
+
+  const bars = useMemo(() => {
+    if (chartTab === 'projects') {
+      return metrics.projectActivitySeries.map((pt) => {
+        const primary = pt.assigned
+        const secondary = pt.completed
+        const total = primary + secondary
+        return {
+          dateLabel: pt.dateLabel,
+          primary,
+          secondary,
+          total,
+          totalFormatted: total.toLocaleString('en-US'),
+          tooltip: `${pt.dateLabel}: ${primary} assigned · ${secondary} completed`,
+        }
+      })
+    }
+    if (chartTab === 'workload') {
+      const list = metrics.employeeWorkloadSeries.length > 0
+        ? metrics.employeeWorkloadSeries
+        : [{ dateLabel: 'Team', fullName: 'Team', active: metrics.projectsSummary.active, completed: metrics.projectsSummary.completed }]
+      return list.map((pt) => {
+        const primary = pt.active
+        const secondary = pt.completed
+        const total = primary + secondary
+        return {
+          dateLabel: pt.dateLabel,
+          primary,
+          secondary,
+          total,
+          totalFormatted: total.toLocaleString('en-US'),
+          tooltip: `${pt.fullName || pt.dateLabel}: ${primary} active · ${secondary} completed`,
+        }
+      })
+    }
+    const isVolume = chartTab === 'volume'
+    return metrics.forecast14Days.map((pt) => {
+      const primary = isVolume ? pt.sent : pt.mailboxMb
+      const secondary = isVolume ? pt.received : pt.archiveMb
+      const total = primary + secondary
+      return {
+        dateLabel: pt.dateLabel,
+        primary,
+        secondary,
+        total,
+        totalFormatted: isVolume ? total.toLocaleString('en-US') : `${total}`,
+        tooltip: `${pt.dateLabel}: ${primary} + ${secondary} = ${total}`,
+      }
+    })
+  }, [chartTab, metrics])
+
+  const handleStartChange = (nextStart) => {
+    setStartDate(nextStart)
+    onDateFilterChange?.({ start_date: nextStart, end_date: endDate })
+  }
+
+  const handleEndChange = (nextEnd) => {
+    setEndDate(nextEnd)
+    onDateFilterChange?.({ start_date: startDate, end_date: nextEnd })
+  }
+
+  const handleClearDates = () => {
+    setStartDate('')
+    setEndDate('')
+    onDateFilterChange?.({ start_date: '', end_date: '' })
+  }
+
+  if (user?.role === 'employee') {
+    return (
+      <EmployeeDashboard
+        data={data}
+        user={user}
+        clients={clients}
+        projects={projects}
+        followUps={followUps}
+        mailOverview={mailOverview}
+        loading={loading}
+        error={error}
+        onRetry={onRetry}
+        onCompleteFollowUp={onCompleteFollowUp}
+        onOpenPage={onOpenPage}
+        onOpenMailManager={onOpenMailManager}
+        startDate={startDate}
+        endDate={endDate}
+        onChangeStart={handleStartChange}
+        onChangeEnd={handleEndChange}
+        onClearDates={handleClearDates}
+      />
+    )
+  }
+
+  const showInitialSkeleton = loading && !data && !mailOverview && users.length === 0
+  if (showInitialSkeleton) {
+    return (
+      <div className="dk-dashboard">
+        <DashboardSkeleton />
+      </div>
+    )
+  }
+
+  const maxTotal = Math.max(...bars.map((b) => b.total), 1)
+
+  return (
+    <div className="dk-dashboard">
+      <DashboardDateFilterBar
+        startDate={startDate}
+        endDate={endDate}
+        onChangeStart={handleStartChange}
+        onChangeEnd={handleEndChange}
+        onClear={handleClearDates}
+      />
+      {error && (
+        <div className="cmail-alert-error" role="alert">
+          <AlertCircle size={15} style={{ flex: 'none' }} />
+          <span style={{ flex: 1 }}>Unable to load live dashboard metrics: {error}</span>
+          {onRetry && (
+            <button type="button" className="button button-secondary btn-xs" onClick={onRetry}>
+              Retry
+            </button>
+          )}
+        </div>
       )}
-    </>
+
+      <section className="dk-card dk-kpi-strip" aria-label="Mail server key metrics">
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-emerald" aria-hidden="true">
+            <Send size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">EMAILS SENT</span>
+            <strong className="dk-metric tabular-nums">
+              {metrics.kpis.emailsSent.toLocaleString('en-US')}
+            </strong>
+          </div>
+        </div>
+
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-purple" aria-hidden="true">
+            <Inbox size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">EMAILS RECEIVED</span>
+            <strong className="dk-metric tabular-nums">
+              {metrics.kpis.emailsReceived.toLocaleString('en-US')}
+            </strong>
+          </div>
+        </div>
+
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-emerald" aria-hidden="true">
+            <CheckCircle2 size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">DELIVERY RATE</span>
+            <strong className="dk-metric tabular-nums">{metrics.kpis.deliveryRate}</strong>
+          </div>
+        </div>
+
+        <div className="dk-kpi-cell">
+          <div className="dk-kpi-icon dk-tint-amber" aria-hidden="true">
+            <AlertTriangle size={16} />
+          </div>
+          <div className="dk-kpi-copy">
+            <span className="dk-label">BOUNCE RATE</span>
+            <strong className="dk-metric tabular-nums">{metrics.kpis.bounceRate}</strong>
+          </div>
+        </div>
+      </section>
+
+      <section className="dk-ops-grid" aria-label="Projects delivery and mailbox capacity">
+        <article className="dk-card dk-ops-card">
+          <div className="dk-ops-head">
+            <div className="dk-ops-title-wrap">
+              <span className="dk-ops-icon dk-tint-emerald" aria-hidden="true">
+                <BriefcaseBusiness size={16} />
+              </span>
+              <div>
+                <h2>Projects &amp; Delivery</h2>
+                <p>Client project progress across team assignments</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="dk-link-btn"
+              onClick={() => onOpenPage?.('Projects')}
+            >
+              View All <ArrowRight size={13} />
+            </button>
+          </div>
+
+          <div className="dk-stat-row">
+            <div className="dk-stat-item">
+              <span className="dk-label">TOTAL</span>
+              <strong className="tabular-nums">{metrics.projectsSummary.total}</strong>
+            </div>
+            <div className="dk-stat-item">
+              <span className="dk-label">ACTIVE</span>
+              <strong className="tabular-nums dk-text-amber">{metrics.projectsSummary.active}</strong>
+            </div>
+            <div className="dk-stat-item">
+              <span className="dk-label">COMPLETED</span>
+              <strong className="tabular-nums dk-text-emerald">{metrics.projectsSummary.completed}</strong>
+            </div>
+          </div>
+
+          <div className="dk-util-block">
+            <div className="dk-util-row">
+              <span className="dk-label">COMPLETION RATE</span>
+              <strong className="tabular-nums">{metrics.projectsSummary.completionRate}%</strong>
+            </div>
+            <div className="dk-util-track" role="progressbar" aria-valuenow={metrics.projectsSummary.completionRate} aria-valuemin={0} aria-valuemax={100} aria-label="Project completion rate">
+              <div className="dk-util-fill dk-fill-emerald" style={{ width: `${metrics.projectsSummary.completionRate}%` }} />
+            </div>
+          </div>
+
+          <div className="dk-ops-foot">
+            <span className="dk-muted-foot">{metrics.projectsSummary.statusNote}</span>
+            <button
+              type="button"
+              className="dk-btn dk-btn-emerald"
+              onClick={() => onOpenPage?.('Projects')}
+            >
+              <Plus size={14} /> Open Projects
+            </button>
+          </div>
+        </article>
+
+        <article className="dk-card dk-ops-card">
+          <div className="dk-ops-head">
+            <div className="dk-ops-title-wrap">
+              <span className="dk-ops-icon dk-tint-purple" aria-hidden="true">
+                <Mail size={16} />
+              </span>
+              <div>
+                <h2>Mailboxes</h2>
+                <p>Provisioned @{metrics.primaryDomain} accounts and seat capacity</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="dk-link-btn"
+              onClick={() => onOpenPage?.('Company Mail')}
+            >
+              View All <ArrowRight size={13} />
+            </button>
+          </div>
+
+          <div className="dk-stat-row">
+            <div className="dk-stat-item">
+              <span className="dk-label">TOTAL</span>
+              <strong className="tabular-nums">{metrics.mailboxes.total}</strong>
+            </div>
+            <div className="dk-stat-item">
+              <span className="dk-label">IN USE</span>
+              <strong className="tabular-nums dk-text-purple">{metrics.mailboxes.inUse}</strong>
+            </div>
+            <div className="dk-stat-item">
+              <span className="dk-label">AVAILABLE</span>
+              <strong className="tabular-nums dk-text-emerald">{metrics.mailboxes.available}</strong>
+            </div>
+          </div>
+
+          <div className="dk-util-block">
+            <div className="dk-util-row">
+              <span className="dk-label">UTILIZATION</span>
+              <strong className="tabular-nums">{metrics.mailboxes.utilization}%</strong>
+            </div>
+            <div className="dk-util-track" role="progressbar" aria-valuenow={metrics.mailboxes.utilization} aria-valuemin={0} aria-valuemax={100} aria-label="Mailbox utilization">
+              <div className="dk-util-fill dk-fill-purple" style={{ width: `${metrics.mailboxes.utilization}%` }} />
+            </div>
+          </div>
+
+          <div className="dk-ops-foot">
+            <span className="dk-muted-foot">{metrics.mailboxes.statusNote}</span>
+            <button
+              type="button"
+              className="dk-btn dk-btn-purple"
+              onClick={() => (onOpenMailManager ? onOpenMailManager() : onOpenPage?.('Company Mail'))}
+            >
+              <Plus size={14} /> Add Mailbox
+            </button>
+          </div>
+        </article>
+      </section>
+
+      <section className="dk-card dk-analytics-card" aria-label="Portal project, team, and mail analytics">
+        <div className="dk-ops-head dk-analytics-head">
+          <div className="dk-ops-title-wrap">
+            <span className="dk-ops-icon dk-tint-neutral" aria-hidden="true">
+              <BarChart3 size={16} />
+            </span>
+            <div>
+              <h2>Portal Activity &amp; Mail Analytics</h2>
+              <p>Live projects, team workload, and @{metrics.primaryDomain} mail telemetry</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="dk-link-btn"
+            onClick={() => onOpenPage?.('Reports')}
+          >
+            View Details <ArrowRight size={13} />
+          </button>
+        </div>
+
+        <div className="dk-analytics-summary">
+          <div className="dk-summary-item">
+            <span className="dk-label">PROJECTS &amp; CLIENTS</span>
+            <strong className="tabular-nums">
+              {metrics.projectsSummary.total} projects
+              <small> · {metrics.projectsSummary.clientsTotal} clients</small>
+            </strong>
+          </div>
+          <div className="dk-summary-item">
+            <span className="dk-label">ACTIVE MAILBOXES</span>
+            <strong className="tabular-nums">{metrics.mailboxes.inUse}</strong>
+          </div>
+          <div className="dk-summary-item">
+            <span className="dk-label">STORAGE USED</span>
+            <strong className="tabular-nums">
+              {metrics.storage.usedLabel}
+              <small> / {metrics.storage.quotaLabel}</small>
+            </strong>
+          </div>
+          <div className="dk-summary-item">
+            <span className="dk-label">INBOX SYNC &amp; UNREAD</span>
+            <strong className="tabular-nums">
+              {metrics.unreadCount} unread
+              <small> · {metrics.totalSyncedMessages} synced messages</small>
+            </strong>
+          </div>
+        </div>
+
+        <div className="dk-analytics-toolbar">
+          <div className="dk-segmented" role="tablist" aria-label="Analytics metric mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'projects'}
+              className={chartTab === 'projects' ? 'is-active' : ''}
+              onClick={() => setChartTab('projects')}
+            >
+              Projects &amp; Delivery
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'workload'}
+              className={chartTab === 'workload' ? 'is-active' : ''}
+              onClick={() => setChartTab('workload')}
+            >
+              Team Workload
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'volume'}
+              className={chartTab === 'volume' ? 'is-active' : ''}
+              onClick={() => setChartTab('volume')}
+            >
+              Mail Volume
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'storage'}
+              className={chartTab === 'storage' ? 'is-active' : ''}
+              onClick={() => setChartTab('storage')}
+            >
+              Storage Usage
+            </button>
+          </div>
+
+          <div className="dk-dot-legend">
+            {chartTab === 'projects' ? (
+              <>
+                <span><i className="dk-dot dk-dot-emerald" /> Assigned</span>
+                <span><i className="dk-dot dk-dot-purple" /> Completed</span>
+              </>
+            ) : chartTab === 'workload' ? (
+              <>
+                <span><i className="dk-dot dk-dot-emerald" /> Active</span>
+                <span><i className="dk-dot dk-dot-purple" /> Completed</span>
+              </>
+            ) : chartTab === 'volume' ? (
+              <>
+                <span><i className="dk-dot dk-dot-emerald" /> Sent</span>
+                <span><i className="dk-dot dk-dot-purple" /> Received</span>
+              </>
+            ) : (
+              <>
+                <span><i className="dk-dot dk-dot-emerald" /> Mailbox (MB)</span>
+                <span><i className="dk-dot dk-dot-purple" /> Archive (MB)</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="dk-bar-chart" role="img" aria-label="Portal analytics stacked bar chart">
+          {bars.map((bar) => {
+            const totalHeightPct = bar.total > 0 ? Math.max(8, Math.round((bar.total / maxTotal) * 100)) : 8
+            const primarySharePct = bar.total > 0 ? Math.round((bar.primary / bar.total) * 100) : 50
+            const secondarySharePct = 100 - primarySharePct
+            return (
+              <div
+                key={bar.dateLabel}
+                className="dk-bar-col"
+                title={bar.tooltip}
+              >
+                <div className="dk-bar-stage">
+                  <div className="dk-bar-stack" style={{ height: `${totalHeightPct}%` }}>
+                    <div className="dk-bar-seg dk-seg-secondary" style={{ height: `${secondarySharePct}%` }} />
+                    <div className="dk-bar-seg dk-seg-primary" style={{ height: `${primarySharePct}%` }} />
+                  </div>
+                </div>
+                <span className="dk-bar-val tabular-nums">{bar.totalFormatted}</span>
+                <span className="dk-bar-date">{bar.dateLabel}</span>
+              </div>
+            )
+          })}
+        </div>
+      </section>
+    </div>
   )
 }

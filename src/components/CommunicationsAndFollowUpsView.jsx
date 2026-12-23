@@ -4,24 +4,13 @@ import {
   MessageSquare, Phone, Plus, Search, ShieldCheck, Users, X,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { formatPortalDateTime, formatPortalSmartDate } from '../utils/dateFormat'
 
 const COMM_TYPES = ['Email', 'Phone Call', 'Meeting', 'WhatsApp', 'Other']
 
-const dateTimeLabel = (value) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(value))
-}
+const dateTimeLabel = (value) => formatPortalDateTime(value)
 
-const dateLabel = (value) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(value))
-}
+const dateLabel = (value) => formatPortalSmartDate(value)
 
 const typeIcon = {
   Email: Mail,
@@ -31,7 +20,7 @@ const typeIcon = {
   Other: MessageSquare,
 }
 
-export function CommunicationsPage({ communications, clients, projects, users, query, onRefresh, notify }) {
+export function CommunicationsPage({ communications, clients, projects, users, currentUser, query, onRefresh, notify }) {
   const [typeFilter, setTypeFilter] = useState('All')
   const [clientFilter, setClientFilter] = useState('')
   const [showModal, setShowModal] = useState(false)
@@ -150,6 +139,7 @@ export function CommunicationsPage({ communications, clients, projects, users, q
           clients={clients}
           projects={projects}
           users={users}
+          currentUser={currentUser}
           onClose={() => setShowModal(false)}
           onSaved={async () => {
             setShowModal(false)
@@ -162,11 +152,12 @@ export function CommunicationsPage({ communications, clients, projects, users, q
   )
 }
 
-function CommunicationModal({ clients, projects, users, onClose, onSaved, notify }) {
+function CommunicationModal({ clients, projects, users, currentUser, onClose, onSaved, notify }) {
+  const isAdmin = currentUser?.role === 'admin'
   const [form, setForm] = useState({
     client_id: clients[0]?.id || '',
     project_id: '',
-    employee_id: users[0]?.id || '',
+    employee_id: isAdmin ? (users[0]?.id || currentUser?.id || '') : (currentUser?.id || ''),
     communication_type: 'Phone Call',
     subject: '',
     description: '',
@@ -228,7 +219,7 @@ function CommunicationModal({ clients, projects, users, onClose, onSaved, notify
             </select>
           </label>
           <label>Employee responsible
-            <select value={form.employee_id} onChange={update('employee_id')}>
+            <select value={form.employee_id} onChange={update('employee_id')} disabled={!isAdmin}>
               {users.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
             </select>
           </label>
@@ -265,7 +256,7 @@ function CommunicationModal({ clients, projects, users, onClose, onSaved, notify
   )
 }
 
-export function FollowUpsPage({ followUps, clients, projects, users, query, onRefresh, notify }) {
+export function FollowUpsPage({ followUps, clients, projects, users, currentUser, query, onRefresh, notify }) {
   const [bucket, setBucket] = useState('all')
   const [showModal, setShowModal] = useState(false)
   const today = new Date().toISOString().slice(0, 10)
@@ -342,7 +333,7 @@ export function FollowUpsPage({ followUps, clients, projects, users, query, onRe
         {[
           { key: 'all', label: `All (${enriched.length})` },
           { key: 'overdue', label: `Overdue (${overdueCount})` },
-          { key: 'upcoming', label: `Upcoming (${upcomingCount})` },
+          { key: 'upcoming', label: `Pending / Upcoming (${upcomingCount})` },
           { key: 'completed', label: `Completed (${completedCount})` },
         ].map((tab) => (
           <button
@@ -398,8 +389,10 @@ export function FollowUpsPage({ followUps, clients, projects, users, query, onRe
                       <span className="status-pill status-hold"><i />Overdue</span>
                     ) : fu.status === 'Completed' ? (
                       <span className="status-pill status-complete"><i />Completed</span>
+                    ) : fu.status === 'Cancelled' ? (
+                      <span className="status-pill status-review"><i />Reassigned / Closed</span>
                     ) : (
-                      <span className="status-pill status-waiting"><i />Upcoming</span>
+                      <span className="status-pill status-waiting"><i />Pending</span>
                     )}
                   </td>
                   <td>
@@ -430,6 +423,7 @@ export function FollowUpsPage({ followUps, clients, projects, users, query, onRe
           clients={clients}
           projects={projects}
           users={users}
+          currentUser={currentUser}
           onClose={() => setShowModal(false)}
           onSaved={async () => {
             setShowModal(false)
@@ -442,11 +436,13 @@ export function FollowUpsPage({ followUps, clients, projects, users, query, onRe
   )
 }
 
-function FollowUpModal({ clients, projects, users, onClose, onSaved, notify }) {
+function FollowUpModal({ clients, projects, users, currentUser, onClose, onSaved, notify }) {
+  const isAdmin = currentUser?.role === 'admin'
   const [form, setForm] = useState({
     client_id: clients[0]?.id || '',
     project_id: '',
-    assigned_employee_id: users[0]?.id || '',
+    assigned_employee_id: isAdmin ? (users[0]?.id || currentUser?.id || '') : (currentUser?.id || ''),
+    item_type: 'follow_up',
     title: '',
     description: '',
     due_date: new Date().toISOString().slice(0, 10),
@@ -495,9 +491,16 @@ function FollowUpModal({ clients, projects, users, onClose, onSaved, notify }) {
               {clientProjects.map((p) => <option key={p.id} value={p.id}>{p.project_code} — {p.name}</option>)}
             </select>
           </label>
+          <label>Task / reminder type
+            <select value={form.item_type} onChange={update('item_type')}>
+              <option value="follow_up">Follow-up</option>
+              <option value="task">Task</option>
+              <option value="meeting_follow_up">Meeting Follow-up</option>
+            </select>
+          </label>
           <label>Reminder date *<input required type="date" value={form.due_date} onChange={update('due_date')} /></label>
           <label>Assigned employee
-            <select value={form.assigned_employee_id} onChange={update('assigned_employee_id')}>
+            <select value={form.assigned_employee_id} onChange={update('assigned_employee_id')} disabled={!isAdmin}>
               {users.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
             </select>
           </label>

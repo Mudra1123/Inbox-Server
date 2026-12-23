@@ -14,6 +14,7 @@ describe('Vercel Serverless Entry & Routing Compatibility', () => {
     const protectedPaths = [
       ['get', '/api/auth/me'],
       ['get', '/api/users'],
+      ['delete', '/api/users/11111111-1111-4111-8111-111111111111'],
       ['get', '/api/clients'],
       ['get', '/api/leads'],
       ['get', '/api/projects'],

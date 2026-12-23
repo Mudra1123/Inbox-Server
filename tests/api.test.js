@@ -486,20 +486,23 @@ describe('Phase 2 Company Inbox & CRM Portal API', () => {
     expect(dash.body.kpis.completed_projects).toBe(1)
     expect(dash.body.kpis.overdue_follow_ups).toBe(1)
 
+    // Monthly archives & exports are admin-only (403 for employee, 200 for admin)
+    expect((await request(app).get('/api/reports/monthly?month=2').set('Authorization', 'Bearer employee-token')).status).toBe(403)
+
     const febArchive = await request(app)
       .get('/api/reports/monthly?month=2')
-      .set('Authorization', 'Bearer employee-token')
+      .set('Authorization', 'Bearer admin-token')
     expect(febArchive.status).toBe(200)
     expect(febArchive.body.selected.stats.new_clients).toBe(1)
     expect(febArchive.body.selected.stats.projects_assigned).toBe(1)
   })
 
-  it('14. enforces uniform user permissions, historical delete restrictions, and Phase 3 empty Gmail state', async () => {
-    // Historical client with projects cannot be hard-deleted by any authenticated user (409 Conflict)
+  it('14. enforces employee delete restrictions, admin historical delete restrictions, and Phase 3 empty Gmail state', async () => {
+    // Employees cannot delete CRM clients (403); historical client with projects returns 409 for admin
     const empDelete = await request(app)
       .delete(`/api/clients/${createdClientId}`)
       .set('Authorization', 'Bearer employee-token')
-    expect(empDelete.status).toBe(409)
+    expect(empDelete.status).toBe(403)
 
     const adminRestrictedDelete = await request(app)
       .delete(`/api/clients/${createdClientId}`)
@@ -523,22 +526,24 @@ describe('Phase 2 Company Inbox & CRM Portal API', () => {
     expect(matchRes.body.client.id).toBe(createdClientId)
   })
 
-  it('exports reports in CSV, Excel (.xlsx), and PDF (.pdf)', async () => {
+  it('exports reports in CSV, Excel (.xlsx), and PDF (.pdf) for admins and blocks employees', async () => {
+    expect((await request(app).get('/api/reports/export?reportType=jan_jun_summary&format=csv').set('Authorization', 'Bearer employee-token')).status).toBe(403)
+
     const csvRes = await request(app)
       .get('/api/reports/export?reportType=jan_jun_summary&format=csv')
-      .set('Authorization', 'Bearer employee-token')
+      .set('Authorization', 'Bearer admin-token')
     expect(csvRes.status).toBe(200)
     expect(csvRes.headers['content-type']).toContain('text/csv')
 
     const xlsxRes = await request(app)
       .get('/api/reports/export?reportType=client_database&format=xlsx')
-      .set('Authorization', 'Bearer employee-token')
+      .set('Authorization', 'Bearer admin-token')
     expect(xlsxRes.status).toBe(200)
     expect(xlsxRes.headers['content-type']).toContain('spreadsheetml.sheet')
 
     const pdfRes = await request(app)
       .get('/api/reports/export?reportType=project_completion&format=pdf')
-      .set('Authorization', 'Bearer employee-token')
+      .set('Authorization', 'Bearer admin-token')
     expect(pdfRes.status).toBe(200)
     expect(pdfRes.headers['content-type']).toContain('application/pdf')
   })

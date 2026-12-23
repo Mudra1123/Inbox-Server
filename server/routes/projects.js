@@ -10,6 +10,7 @@ import {
   validateBody,
 } from '../utils/validation.js'
 import { assertValidInternalAssignee } from '../utils/assignees.js'
+import { canUserAccessClient } from './clients.js'
 import { canUserAccessConversation, loadAccessibleProjectLinkContext } from './inbox.js'
 
 const upload = multer({
@@ -25,7 +26,13 @@ function sanitizeFileName(name) {
 }
 
 export function canAccessProjectDocuments(user, project) {
-  return Boolean(user && user.is_active && project)
+  if (!user || !user.is_active || !project) return false
+  if (user.role === 'admin') return true
+  if (user.role !== 'employee') return false
+  return (
+    project.assigned_employee_id === user.id ||
+    canUserAccessClient(user, project.client)
+  )
 }
 
 async function assertProjectEmailLinkAccess(db, user, projectId, conversationId) {
@@ -68,9 +75,13 @@ function assertValidProjectStoragePath(projectId, storagePath) {
   }
 }
 
-export function createProjectsRouter({ getDb, getStorage, requireAuth }) {
+export function createProjectsRouter({ getDb, getStorage, requireAuth, requireAdmin }) {
   const router = express.Router()
   router.use(['/projects', '/project-updates'], requireAuth)
+  const adminOnly = requireAdmin || ((req, res, next) => {
+    if (req.user?.role !== 'admin') return next(new HttpError(403, 'Administrator access required.'))
+    return next()
+  })
 
   router.get('/projects', requireAuth, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
@@ -144,14 +155,25 @@ export function createProjectsRouter({ getDb, getStorage, requireAuth }) {
     if (parsed.error) throw new HttpError(400, parsed.error, parsed.issues)
 
     const db = getDb(req.accessToken)
-    const { error: clientErr } = await db
+    const { data: targetClient, error: clientErr } = await db
       .from('clients')
-      .select('id')
+      .select('id, assigned_employee_id')
       .eq('id', parsed.data.client_id)
       .single()
     if (clientErr) throw mapSupabaseError(clientErr, 'Target client not found')
+    if (!canUserAccessClient(req.user, targetClient)) {
+      throw new HttpError(403, 'You are not authorized to create a project for this client.')
+    }
+    if (
+      req.user.role !== 'admin' &&
+      parsed.data.assigned_employee_id &&
+      parsed.data.assigned_employee_id !== req.user.id
+    ) {
+      throw new HttpError(403, 'Employees can only create projects assigned to themselves.')
+    }
 
-    const assignedEmployeeId = parsed.data.assigned_employee_id || req.user.id
+    const assignedEmployeeId =
+      req.user.role === 'admin' ? (parsed.data.assigned_employee_id || req.user.id) : req.user.id
     await assertValidInternalAssignee(db, assignedEmployeeId)
 
     const payload = {
@@ -301,12 +323,29 @@ export function createProjectsRouter({ getDb, getStorage, requireAuth }) {
     if (!canAccessProjectDocuments(req.user, existing)) {
       throw new HttpError(403, 'You are not authorized to modify this project.')
     }
+    if (req.user.role !== 'admin') {
+      if ('client_id' in parsed.data && parsed.data.client_id && parsed.data.client_id !== existing.client_id) {
+        throw new HttpError(403, 'Employees cannot move projects to another client.')
+      }
+      if (
+        'assigned_employee_id' in parsed.data &&
+        parsed.data.assigned_employee_id &&
+        parsed.data.assigned_employee_id !== existing.assigned_employee_id
+      ) {
+        throw new HttpError(403, 'Employees cannot reassign projects to another team member.')
+      }
+    }
 
     if ('assigned_employee_id' in parsed.data && parsed.data.assigned_employee_id) {
       await assertValidInternalAssignee(db, parsed.data.assigned_employee_id)
     }
 
     const updatesPayload = { ...parsed.data }
+    if (req.user.role !== 'admin') {
+      delete updatesPayload.client_id
+      delete updatesPayload.assigned_employee_id
+      delete updatesPayload.is_demo
+    }
     if (updatesPayload.status === 'Delivered') {
       if (!updatesPayload.delivery_date && !existing.delivery_date) {
         updatesPayload.delivery_date = new Date().toISOString().slice(0, 10)
@@ -548,7 +587,7 @@ export function createProjectsRouter({ getDb, getStorage, requireAuth }) {
     res.json({ signed_url: signed.signedUrl, file_name: doc.file_name })
   }))
 
-  router.delete('/projects/:id/documents/:docId', requireAuth, asyncHandler(async (req, res) => {
+  router.delete('/projects/:id/documents/:docId', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const { data: doc, error } = await db
       .from('project_documents')
@@ -618,7 +657,7 @@ export function createProjectsRouter({ getDb, getStorage, requireAuth }) {
     res.json({ deleted: true })
   }))
 
-  router.delete('/projects/:id', requireAuth, asyncHandler(async (req, res) => {
+  router.delete('/projects/:id', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const { data: existing } = await db.from('projects').select('id, project_code, name').eq('id', req.params.id).maybeSingle()
     if (!existing) throw new HttpError(404, 'Project not found')

@@ -153,12 +153,25 @@ function createRbacStore() {
     then(resolve, reject) { return this._exec().then(resolve, reject) }
   }
 
+  const authUpdates = []
   return {
     tables,
+    authUpdates,
     db: { from: (t) => new QueryBuilder(t) },
     adminAuth: {
       createUser: async ({ email }) => ({
         data: { user: { id: crypto.randomUUID(), email } },
+        error: null,
+      }),
+      updateUserById: async (id, attrs) => {
+        authUpdates.push({ id, ...attrs })
+        return {
+          data: { user: { id, ...attrs } },
+          error: null,
+        }
+      },
+      deleteUser: async (id) => ({
+        data: { user: { id } },
         error: null,
       }),
     },
@@ -170,8 +183,8 @@ function createRbacStore() {
   }
 }
 
-describe('Unified Workspace User Permissions & Authentication Security', () => {
-  it('grants all active authenticated users uniform application permissions while rejecting unauthenticated requests', async () => {
+describe('Admin vs Employee Least-Privilege Permissions & Authentication Security', () => {
+  it('enforces admin-only user, audit, sync, and delete controls while keeping employee assigned access', async () => {
     const store = createRbacStore()
     const app = createApp({
       getDb: () => store.db,
@@ -185,29 +198,153 @@ describe('Unified Workspace User Permissions & Authentication Security', () => {
     expect((await request(app).get('/api/gmail/status')).status).toBe(401)
     expect((await request(app).get('/api/clients')).status).toBe(401)
 
-    // Both existing accounts receive identical application feature access
-    for (const tok of ['promoted-admin-token', 'ordinary-emp-token']) {
-      expect((await request(app).get('/api/auth/me').set('Authorization', `Bearer ${tok}`)).status).toBe(200)
-      expect((await request(app).get('/api/reports/dashboard').set('Authorization', `Bearer ${tok}`)).status).toBe(200)
-      expect((await request(app).get('/api/clients').set('Authorization', `Bearer ${tok}`)).body.clients.length).toBe(1)
-      expect((await request(app).get('/api/projects').set('Authorization', `Bearer ${tok}`)).body.projects.length).toBe(1)
-      expect((await request(app).get('/api/activity-logs').set('Authorization', `Bearer ${tok}`)).status).toBe(200)
-      expect((await request(app).get('/api/email-sync-history').set('Authorization', `Bearer ${tok}`)).status).toBe(200)
-      expect((await request(app).get('/api/gmail/status').set('Authorization', `Bearer ${tok}`)).status).toBe(200)
-    }
+    // Admin sees company-wide data and admin endpoints; employee sees assigned CRM data only
+    expect((await request(app).get('/api/auth/me').set('Authorization', 'Bearer promoted-admin-token')).status).toBe(200)
+    expect((await request(app).get('/api/activity-logs').set('Authorization', 'Bearer promoted-admin-token')).status).toBe(200)
+    expect((await request(app).get('/api/email-sync-history').set('Authorization', 'Bearer promoted-admin-token')).status).toBe(200)
+    expect((await request(app).get('/api/gmail/status').set('Authorization', 'Bearer promoted-admin-token')).status).toBe(200)
 
-    const empCreateUser = await request(app)
+    expect((await request(app).get('/api/auth/me').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(200)
+    expect((await request(app).get('/api/reports/dashboard').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(200)
+    expect((await request(app).get('/api/clients').set('Authorization', 'Bearer ordinary-emp-token')).body.clients.length).toBe(1)
+    expect((await request(app).get('/api/projects').set('Authorization', 'Bearer ordinary-emp-token')).body.projects.length).toBe(1)
+    expect((await request(app).get('/api/activity-logs').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(403)
+    expect((await request(app).get('/api/email-sync-history').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(403)
+    expect((await request(app).get('/api/gmail/status').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(403)
+    expect((await request(app).get('/api/reports/monthly').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(403)
+    expect((await request(app).get('/api/reports/export?reportType=jan_jun_summary&format=csv').set('Authorization', 'Bearer ordinary-emp-token')).status).toBe(403)
+
+    // Employee cannot create or update user accounts
+    const empCreateBlocked = await request(app)
       .post('/api/users')
       .set('Authorization', 'Bearer ordinary-emp-token')
-      .send({ full_name: 'New Hire', email: 'hire@tejaskpaisoftware.com', password: 'Password123!' })
-    expect(empCreateUser.status).toBe(201)
-    expect(empCreateUser.body.user.role).toBe('employee')
+      .send({ full_name: 'New Hire', email: 'hire@tejaskpai.com', password: 'Password123!' })
+    expect(empCreateBlocked.status).toBe(403)
 
+    // Admin validates @tejaskpai.com domain and can create/edit employee accounts
+    const rejectedGmailCreate = await request(app)
+      .post('/api/users')
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({ full_name: 'Personal User', email: 'personal@gmail.com', password: 'Password123!' })
+    expect(rejectedGmailCreate.status).toBe(400)
+    expect(rejectedGmailCreate.body.error).toContain('@tejaskpai.com')
+
+    const adminCreateUser = await request(app)
+      .post('/api/users')
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({ full_name: 'New Hire', email: 'hire@tejaskpai.com', password: 'Password123!' })
+    expect(adminCreateUser.status).toBe(201)
+    expect(adminCreateUser.body.user.role).toBe('employee')
+    expect(adminCreateUser.body.user.job_title).toBeNull()
+    const newHireId = adminCreateUser.body.user.id
+
+    // Employee cannot edit users; Admin can edit employee details while gmail.com edits are blocked
+    expect(
+      (await request(app).put(`/api/users/${newHireId}`).set('Authorization', 'Bearer ordinary-emp-token').send({ full_name: 'Blocked' })).status
+    ).toBe(403)
+
+    const rejectedGmailEdit = await request(app)
+      .put(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({ email: 'hire.personal@gmail.com' })
+    expect(rejectedGmailEdit.status).toBe(400)
+
+    const validAdminEdit = await request(app)
+      .put(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({
+        full_name: 'Updated Hire',
+        email: 'updated.hire@tejaskpai.com',
+        job_title: 'Senior Coordinator',
+      })
+    expect(validAdminEdit.status).toBe(200)
+    expect(validAdminEdit.body.user.full_name).toBe('Updated Hire')
+    expect(validAdminEdit.body.user.email).toBe('updated.hire@tejaskpai.com')
+    expect(validAdminEdit.body.user.job_title).toBe('Senior Coordinator')
+
+    // Admin can reset an employee's password without persisting or logging the plaintext password
+    const shortPasswordRes = await request(app)
+      .put(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({ password: '123' })
+    expect(shortPasswordRes.status).toBe(400)
+
+    const validPasswordReset = await request(app)
+      .put(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({ password: 'TempResetPassword1!' })
+    expect(validPasswordReset.status).toBe(200)
+    expect(validPasswordReset.body.user.password).toBeUndefined()
+    expect(store.authUpdates.some((u) => u.id === newHireId && u.password === 'TempResetPassword1!')).toBe(true)
+    const serializedAudit = JSON.stringify(store.tables.activity_logs)
+    expect(serializedAudit).not.toContain('TempResetPassword1!')
+    expect(serializedAudit).toContain('password_updated')
+
+    // Only Admin can delete another user's account
+    const empDeleteAttempt = await request(app)
+      .delete(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer ordinary-emp-token')
+    expect(empDeleteAttempt.status).toBe(403)
+
+    const adminSelfDeleteAttempt = await request(app)
+      .delete(`/api/users/${ADMIN_ID}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+    expect(adminSelfDeleteAttempt.status).toBe(403)
+
+    // Assigned records trigger clean 409 before Auth deletion with exact blocker list
+    const adminAssignedDelete = await request(app)
+      .delete(`/api/users/${EMP_ID}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+    expect(adminAssignedDelete.status).toBe(409)
+    expect(adminAssignedDelete.body.details?.blockers).toContain('assigned clients')
+    expect(adminAssignedDelete.body.details?.blockers).toContain('assigned projects')
+    expect(adminAssignedDelete.body.details?.safe_alternative).toBe('deactivate')
+
+    // Provisioned internal mailbox blocks deletion to prevent orphaned/silently purged mail data
+    store.tables.internal_mailboxes = [
+      { id: crypto.randomUUID(), user_id: newHireId, email_address: 'updated.hire@tejaskpai.com', status: 'active' },
+    ]
+    const mailboxBlockedDelete = await request(app)
+      .delete(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+    expect(mailboxBlockedDelete.status).toBe(409)
+    expect(mailboxBlockedDelete.body.error).toContain('provisioned company mailbox')
+    store.tables.internal_mailboxes = []
+
+    // Simulate unapplied Migration 011 (PGRST205 on internal_mailboxes) — deletion must still succeed safely
+    const origFrom = store.db.from
+    store.db.from = (t) => {
+      if (t === 'internal_mailboxes') {
+        const qb = origFrom(t)
+        qb._exec = async () => ({
+          data: null,
+          error: { code: 'PGRST205', message: "Could not find the table 'public.internal_mailboxes' in the schema cache" },
+        })
+        return qb
+      }
+      return origFrom(t)
+    }
+
+    // Admin successfully deletes unassigned account
+    const adminDeleteNewHire = await request(app)
+      .delete(`/api/users/${newHireId}`)
+      .set('Authorization', 'Bearer promoted-admin-token')
+    store.db.from = origFrom
+    expect(adminDeleteNewHire.status).toBe(200)
+    expect(adminDeleteNewHire.body.deleted).toBe(true)
+
+    // Only Admin can match unmatched emails to clients (403 for employee, 200 for admin)
     const empMatchEmail = await request(app)
       .post('/api/emails/eeee1111-eeee-4eee-8eee-eeeeeeeeeee1/match-client')
       .set('Authorization', 'Bearer ordinary-emp-token')
       .send({ client_id: 'aaaa1111-aaaa-4aaa-8aaa-aaaaaaaaaaa1' })
-    expect(empMatchEmail.status).toBe(200)
+    expect(empMatchEmail.status).toBe(403)
+
+    const adminMatchEmail = await request(app)
+      .post('/api/emails/eeee1111-eeee-4eee-8eee-eeeeeeeeeee1/match-client')
+      .set('Authorization', 'Bearer promoted-admin-token')
+      .send({ client_id: 'aaaa1111-aaaa-4aaa-8aaa-aaaaaaaaaaa1' })
+    expect(adminMatchEmail.status).toBe(200)
   })
 
   it('verifies Migration 007 SQL defines targeted admin promotion and admin-only activity_logs / email_sync_history RLS', () => {

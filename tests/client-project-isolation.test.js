@@ -384,29 +384,29 @@ describe('Phase 3 Security Audit: Client and Project RLS & API Isolation', () =>
     expect(adminProjects.status).toBe(200)
     expect(adminProjects.body.projects.length).toBe(3)
 
-    // Active authenticated users see all company records uniformly via Express, while unauthenticated & inactive are blocked
+    // Employees only see their own assigned clients and projects via Express, while inactive & unauthenticated remain blocked
     const empAClients = await request(app).get('/api/clients').set('Authorization', 'Bearer empA-token')
     expect(empAClients.status).toBe(200)
-    expect(empAClients.body.clients.map((c) => c.id).sort()).toEqual([IDS.clientA, IDS.clientB].sort())
+    expect(empAClients.body.clients.map((c) => c.id)).toEqual([IDS.clientA])
 
     const empAProjects = await request(app).get('/api/projects').set('Authorization', 'Bearer empA-token')
     expect(empAProjects.status).toBe(200)
-    expect(empAProjects.body.projects.length).toBe(3)
+    expect(empAProjects.body.projects.map((p) => p.id)).toEqual([IDS.projA])
 
     const empBClients = await request(app).get('/api/clients').set('Authorization', 'Bearer empB-token')
     expect(empBClients.status).toBe(200)
-    expect(empBClients.body.clients.map((c) => c.id).sort()).toEqual([IDS.clientA, IDS.clientB].sort())
+    expect(empBClients.body.clients.map((c) => c.id)).toEqual([IDS.clientB])
 
     const empADash = await request(app).get('/api/reports/dashboard').set('Authorization', 'Bearer empA-token')
-    expect(empADash.body.kpis.total_clients).toBe(2)
-    expect(empADash.body.kpis.total_projects).toBe(3)
+    expect(empADash.body.kpis.total_clients).toBe(1)
+    expect(empADash.body.kpis.total_projects).toBe(1)
 
     // Inactive users remain denied (403) and unauthenticated requests remain denied (401)
     expect((await request(app).get('/api/clients').set('Authorization', 'Bearer inactive-token')).status).toBe(403)
     expect((await request(app).get('/api/projects')).status).toBe(401)
   })
 
-  it('tracks data ownership (created_by) uniformly and validates active assignees across users', async () => {
+  it('tracks data ownership (created_by) and isolates client assignment/reassignment between Employee and Admin', async () => {
     const store = createClientProjectIsolationStore()
     const app = createApp({
       getDb: () => store.db,
@@ -414,39 +414,55 @@ describe('Phase 3 Security Audit: Client and Project RLS & API Isolation', () =>
       supabaseConfigured: true,
     })
 
-    // Inactive user cannot be assigned as owner
-    const badAssigneeCreate = await request(app)
+    // Admin cannot assign inactive user (400); Employee cannot assign another user (403)
+    const badAssigneeAdmin = await request(app)
       .post('/api/clients')
-      .set('Authorization', 'Bearer empA-token')
+      .set('Authorization', 'Bearer admin-token')
       .send({
         name: 'Bad Owner Client',
         company_name: 'Bad Owner Corp',
         email: 'bad@corp.ca',
         assigned_employee_id: IDS.inactiveEmp,
       })
-    expect(badAssigneeCreate.status).toBe(400)
+    expect(badAssigneeAdmin.status).toBe(400)
 
-    // Active user can create client and server records created_by from req.user.id
+    const crossAssignEmp = await request(app)
+      .post('/api/clients')
+      .set('Authorization', 'Bearer empA-token')
+      .send({
+        name: 'Blocked Cross Assign',
+        company_name: 'Blocked Corp',
+        email: 'blocked@corp.ca',
+        assigned_employee_id: IDS.empB,
+      })
+    expect(crossAssignEmp.status).toBe(403)
+
+    // Employee creates own client and server records created_by and assigned_employee_id from req.user.id
     const okCreate = await request(app)
       .post('/api/clients')
       .set('Authorization', 'Bearer empA-token')
       .send({
-        name: 'Shared Client',
-        company_name: 'Shared Corp',
-        email: 'shared@corp.ca',
-        assigned_employee_id: IDS.empB,
+        name: 'Own Client',
+        company_name: 'Own Corp',
+        email: 'own@corp.ca',
       })
     expect(okCreate.status).toBe(201)
     expect(okCreate.body.client.created_by).toBe(IDS.empA)
-    expect(okCreate.body.client.assigned_employee_id).toBe(IDS.empB)
+    expect(okCreate.body.client.assigned_employee_id).toBe(IDS.empA)
 
-    // Any active user can update clients & reassign ownership consistently
-    const reassignRes = await request(app)
+    // Employee B cannot modify or reassign Employee A's client (403); Admin can reassign (200)
+    const empBReassign = await request(app)
       .put(`/api/clients/${IDS.clientA}`)
       .set('Authorization', 'Bearer empB-token')
       .send({ assigned_employee_id: IDS.empB })
-    expect(reassignRes.status).toBe(200)
-    expect(reassignRes.body.client.assigned_employee_id).toBe(IDS.empB)
+    expect(empBReassign.status).toBe(403)
+
+    const adminReassign = await request(app)
+      .put(`/api/clients/${IDS.clientA}`)
+      .set('Authorization', 'Bearer admin-token')
+      .send({ assigned_employee_id: IDS.empB })
+    expect(adminReassign.status).toBe(200)
+    expect(adminReassign.body.client.assigned_employee_id).toBe(IDS.empB)
   })
 
   it('rejects cross-client linking in POST /api/conversations/:id/link-project with HTTP 403 while permitting same-client linking', async () => {

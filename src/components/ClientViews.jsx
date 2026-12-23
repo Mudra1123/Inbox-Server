@@ -4,14 +4,12 @@ import {
   Plus, Search, ShieldCheck, Trash2, Users, X,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { formatPortalSmartDate } from '../utils/dateFormat'
 
 const CLIENT_STATUSES = ['Lead', 'Contacted', 'Interested', 'Active', 'Inactive', 'Archived']
 const CLIENT_TYPES = ['Corporate', 'SMB', 'Startup', 'Enterprise', 'Agency', 'Healthcare', 'Retail', 'E-commerce']
 
-const dateLabel = (value, options = { month: 'short', day: 'numeric', year: 'numeric' }) => {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('en-CA', options).format(new Date(value))
-}
+const dateLabel = (value) => formatPortalSmartDate(value)
 
 const statusClassMap = {
   Active: 'client-active',

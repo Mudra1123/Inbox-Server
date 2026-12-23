@@ -34,3 +34,15 @@ export function createUserSupabaseClient(accessToken) {
     },
   })
 }
+
+export function createPublicSupabaseClient() {
+  if (!isSupabaseConfigured()) {
+    throw new Error('Supabase environment variables are not configured.')
+  }
+  return createClient(env.supabaseUrl, env.supabaseAnonKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  })
+}

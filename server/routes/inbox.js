@@ -2,6 +2,7 @@ import express from 'express'
 import { env } from '../config/env.js'
 import { asyncHandler, HttpError, mapSupabaseError } from '../utils/errors.js'
 import { logActivity } from '../utils/activity.js'
+import { canUserAccessClient } from './clients.js'
 import { canAccessProjectDocuments } from './projects.js'
 
 /**
@@ -65,21 +66,38 @@ function hasAccessibleProjectLink(accessibleContext, conversationId, entityClien
  *   to the employee OR whose conversation is linked to an authorized same-client project.
  * - Client / inactive / other roles: denied.
  */
-export function canUserAccessEmail(user, email) {
-  return Boolean(user && user.is_active && email)
+export function canUserAccessEmail(user, email, accessibleContext = null) {
+  if (!user || !user.is_active || !email) return false
+  if (user.role === 'admin') return true
+  if (user.role !== 'employee') return false
+  if (!email.client_id) return false
+  return (
+    canUserAccessClient(user, email.client) ||
+    hasAccessibleProjectLink(accessibleContext, email.conversation_id, email.client_id)
+  )
 }
 
-export function canUserAccessConversation(user, conv) {
-  return Boolean(user && user.is_active && conv)
+export function canUserAccessConversation(user, conv, convEmails = [], accessibleContext = null) {
+  if (!user || !user.is_active || !conv) return false
+  if (user.role === 'admin') return true
+  if (user.role !== 'employee') return false
+  if (conv.client && canUserAccessClient(user, conv.client)) return true
+  if ((convEmails || []).some((em) => canUserAccessEmail(user, em, accessibleContext))) return true
+  if (conv.client_id && hasAccessibleProjectLink(accessibleContext, conv.id, conv.client_id)) return true
+  return false
 }
 
 /**
  * Phase 3 email & conversation management endpoints (read-only Gmail data).
  * Never fabricates fake Gmail messages and exposes NO send/reply/forward/delete actions.
  */
-export function createInboxRouter({ getDb, getStorage, requireAuth }) {
+export function createInboxRouter({ getDb, getStorage, requireAuth, requireAdmin }) {
   const router = express.Router()
   router.use(['/conversations', '/emails', '/email-sync-history'], requireAuth)
+  const adminOnly = requireAdmin || ((req, res, next) => {
+    if (req.user?.role !== 'admin') return next(new HttpError(403, 'Administrator access required.'))
+    return next()
+  })
 
   router.get('/conversations', requireAuth, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
@@ -87,7 +105,7 @@ export function createInboxRouter({ getDb, getStorage, requireAuth }) {
 
     let query = db
       .from('conversations')
-      .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id)')
+      .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id, is_demo)')
       .order('last_message_at', { ascending: false, nullsFirst: false })
 
     if (client_id) query = query.eq('client_id', client_id)
@@ -148,12 +166,12 @@ export function createInboxRouter({ getDb, getStorage, requireAuth }) {
     const [{ data: conversation, error }, { data: messages }, { accessibleConversationIds, linksByConv }] = await Promise.all([
       db
         .from('conversations')
-        .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id)')
+        .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id, is_demo)')
         .eq('id', req.params.id)
         .single(),
       db
         .from('emails')
-        .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id), attachments:email_attachments(*)')
+        .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id, is_demo), attachments:email_attachments(*)')
         .eq('conversation_id', req.params.id)
         .order('sent_at', { ascending: true }),
       loadAccessibleProjectLinkContext(db, req.user),
@@ -241,7 +259,7 @@ export function createInboxRouter({ getDb, getStorage, requireAuth }) {
 
     let query = db
       .from('emails')
-      .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id), attachments:email_attachments(*)')
+      .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id, is_demo), attachments:email_attachments(*)')
       .order('sent_at', { ascending: false })
 
     if (client_id) query = query.eq('client_id', client_id)
@@ -319,7 +337,7 @@ export function createInboxRouter({ getDb, getStorage, requireAuth }) {
     const [{ data: email, error }, { accessibleConversationIds, linksByConv }] = await Promise.all([
       db
         .from('emails')
-        .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id), attachments:email_attachments(*)')
+        .select('*, client:clients(id, client_code, name, company_name, email, assigned_employee_id, is_demo), attachments:email_attachments(*)')
         .eq('id', req.params.id)
         .single(),
       loadAccessibleProjectLinkContext(db, req.user),
@@ -385,7 +403,7 @@ export function createInboxRouter({ getDb, getStorage, requireAuth }) {
     res.json({ signed_url: signed.signedUrl, file_name: att.file_name })
   }))
 
-  router.post('/emails/:id/match-client', requireAuth, asyncHandler(async (req, res) => {
+  router.post('/emails/:id/match-client', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const clientId = req.body?.client_id
     if (!clientId) throw new HttpError(400, 'client_id is required')
 
@@ -423,7 +441,7 @@ export function createInboxRouter({ getDb, getStorage, requireAuth }) {
     res.json({ email: updatedEmail })
   }))
 
-  router.get('/email-sync-history', requireAuth, asyncHandler(async (req, res) => {
+  router.get('/email-sync-history', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const [{ data: history, error }, { data: conn }] = await Promise.all([
       db.from('email_sync_history').select('*').order('started_at', { ascending: false }).limit(20),

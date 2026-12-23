@@ -2,17 +2,67 @@ import express from 'express'
 import { asyncHandler, HttpError, mapSupabaseError } from '../utils/errors.js'
 import { buildCsvBuffer, buildPdfBuffer, buildXlsxBuffer } from '../utils/exporters.js'
 import { canUserAccessClient } from './clients.js'
+import { canUserAccessLead } from './leads.js'
 import { canAccessProjectDocuments } from './projects.js'
 import { canUserAccessConversation, canUserAccessEmail, loadAccessibleProjectLinkContext } from './inbox.js'
 
-const MONTH_DEFS = [
-  { index: 1, key: '2026-01', label: 'Jan', name: 'January 2026' },
-  { index: 2, key: '2026-02', label: 'Feb', name: 'February 2026' },
-  { index: 3, key: '2026-03', label: 'Mar', name: 'March 2026' },
-  { index: 4, key: '2026-04', label: 'Apr', name: 'April 2026' },
-  { index: 5, key: '2026-05', label: 'May 2026' },
-  { index: 6, key: '2026-06', label: 'Jun', name: 'June 2026' },
+const MONTH_SHORT_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const MONTH_FULL_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
 ]
+
+function buildYearMonthDefs(year = 2026) {
+  const numericYear = Number.isInteger(Number(year)) && Number(year) >= 2000 && Number(year) <= 2100 ? Number(year) : 2026
+  return MONTH_SHORT_NAMES.map((label, idx) => ({
+    index: idx + 1,
+    key: `${numericYear}-${String(idx + 1).padStart(2, '0')}`,
+    label,
+    name: `${MONTH_FULL_NAMES[idx]} ${numericYear}`,
+  }))
+}
+
+function buildMonthDefsForRange({ year, startDate, endDate } = {}) {
+  const startKey = startDate ? String(startDate).slice(0, 7) : ''
+  const endKey = endDate ? String(endDate).slice(0, 7) : ''
+  if (startKey && endKey && /^\d{4}-\d{2}$/.test(startKey) && /^\d{4}-\d{2}$/.test(endKey) && startKey <= endKey) {
+    const defs = []
+    let [y, m] = startKey.split('-').map(Number)
+    const [endY, endM] = endKey.split('-').map(Number)
+    let guard = 0
+    while ((y < endY || (y === endY && m <= endM)) && guard < 120) {
+      guard += 1
+      defs.push({
+        index: defs.length + 1,
+        key: `${y}-${String(m).padStart(2, '0')}`,
+        label: `${MONTH_SHORT_NAMES[m - 1]} ${String(y).slice(-2)}`,
+        name: `${MONTH_FULL_NAMES[m - 1]} ${y}`,
+      })
+      m += 1
+      if (m > 12) {
+        m = 1
+        y += 1
+      }
+    }
+    if (defs.length > 0) return defs
+  }
+  return buildYearMonthDefs(year || 2026)
+}
+
+function dateOnly(val) {
+  return val ? String(val).slice(0, 10) : ''
+}
+
+function isWithinDateRange(val, startDate, endDate) {
+  const start = dateOnly(startDate)
+  const end = dateOnly(endDate)
+  if (!start && !end) return true
+  const d = dateOnly(val)
+  if (!d) return false
+  if (start && d < start) return false
+  if (end && d > end) return false
+  return true
+}
 
 const COMPLETED_STATUSES = new Set(['Completed', 'Delivered'])
 const ONGOING_STATUSES = new Set(['In Progress', 'Waiting for Client', 'Under Review', 'Revision Required'])
@@ -28,9 +78,13 @@ function monthEnd(ymKey) {
   return `${ymKey}-${String(lastDay).padStart(2, '0')}`
 }
 
-export function createReportsRouter({ getDb, requireAuth }) {
+export function createReportsRouter({ getDb, requireAuth, requireAdmin }) {
   const router = express.Router()
   router.use('/reports', requireAuth)
+  const adminOnly = requireAdmin || ((req, res, next) => {
+    if (req.user?.role !== 'admin') return next(new HttpError(403, 'Administrator access required.'))
+    return next()
+  })
 
   async function fetchCoreDatasets(db, user) {
     const [
@@ -109,9 +163,26 @@ export function createReportsRouter({ getDb, requireAuth }) {
     if (firstErr) throw mapSupabaseError(firstErr, 'Failed to aggregate report data')
 
     const authorizedClients = (clients || []).filter((c) => canUserAccessClient(user, c))
+    const authorizedLeads = (leads || []).filter((l) => canUserAccessLead(user, l))
     const authorizedProjects = (projects || []).filter((p) => canAccessProjectDocuments(user, p))
-    const authorizedComms = (communications || []).filter((cm) => Boolean(user && user.is_active && cm))
-    const authorizedFollowUps = (followUps || []).filter((fu) => Boolean(user && user.is_active && fu))
+    const authorizedComms = (communications || []).filter(
+      (cm) =>
+        Boolean(user && user.is_active && cm) &&
+        !(cm.client && !canUserAccessClient(user, cm.client)) &&
+        (user.role === 'admin' ||
+          cm.employee_id === user.id ||
+          (cm.client && canUserAccessClient(user, cm.client)) ||
+          (cm.project && canAccessProjectDocuments(user, cm.project)))
+    )
+    const authorizedFollowUps = (followUps || []).filter(
+      (fu) =>
+        Boolean(user && user.is_active && fu) &&
+        !(fu.client && !canUserAccessClient(user, fu.client)) &&
+        (user.role === 'admin' ||
+          fu.assigned_employee_id === user.id ||
+          (fu.client && canUserAccessClient(user, fu.client)) ||
+          (fu.project && canAccessProjectDocuments(user, fu.project)))
+    )
     const authorizedConversations = (conversations || []).filter((cv) =>
       canUserAccessConversation(user, cv, [], linkCtx.accessibleConversationIds)
     )
@@ -123,7 +194,7 @@ export function createReportsRouter({ getDb, requireAuth }) {
 
     return {
       clients: authorizedClients,
-      leads: leads || [],
+      leads: authorizedLeads,
       projects: authorizedProjects,
       communications: authorizedComms,
       followUps: authorizedFollowUps,
@@ -135,16 +206,35 @@ export function createReportsRouter({ getDb, requireAuth }) {
 
   router.get('/reports/dashboard', requireAuth, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
-    const {
-      clients,
-      leads,
-      projects,
-      communications,
-      followUps,
-      conversations,
-      emails,
-      emailAttachments,
-    } = await fetchCoreDatasets(db, req.user)
+    const startDate = dateOnly(req.query.start_date)
+    const endDate = dateOnly(req.query.end_date)
+    const activeYear = req.query.year ? Number(req.query.year) : 2026
+    const monthDefs = buildMonthDefsForRange({ year: activeYear, startDate, endDate })
+    const rawDatasets = await fetchCoreDatasets(db, req.user)
+
+    const clients = (startDate || endDate)
+      ? rawDatasets.clients.filter((c) => isWithinDateRange(c.date_added || c.created_at, startDate, endDate))
+      : rawDatasets.clients
+    const leads = (startDate || endDate)
+      ? rawDatasets.leads.filter((l) => isWithinDateRange(l.date_added || l.created_at, startDate, endDate))
+      : rawDatasets.leads
+    const projects = (startDate || endDate)
+      ? rawDatasets.projects.filter((p) => isWithinDateRange(p.assigned_date || p.start_date || p.created_at, startDate, endDate))
+      : rawDatasets.projects
+    const communications = (startDate || endDate)
+      ? rawDatasets.communications.filter((cm) => isWithinDateRange(cm.occurred_at || cm.created_at, startDate, endDate))
+      : rawDatasets.communications
+    const followUps = (startDate || endDate)
+      ? rawDatasets.followUps.filter((fu) => isWithinDateRange(fu.due_date || fu.created_at, startDate, endDate))
+      : rawDatasets.followUps
+    const conversations = (startDate || endDate)
+      ? rawDatasets.conversations.filter((cv) => isWithinDateRange(cv.last_message_at, startDate, endDate))
+      : rawDatasets.conversations
+    const emails = (startDate || endDate)
+      ? rawDatasets.emails.filter((em) => isWithinDateRange(em.sent_at, startDate, endDate))
+      : rawDatasets.emails
+    const allowedEmailIds = new Set(emails.map((em) => em.id))
+    const emailAttachments = rawDatasets.emailAttachments.filter((att) => allowedEmailIds.has(att.email_id))
     const today = new Date().toISOString().slice(0, 10)
 
     const activeClients = clients.filter((c) => c.status === 'Active')
@@ -154,10 +244,11 @@ export function createReportsRouter({ getDb, requireAuth }) {
     const cancelledProjects = projects.filter((p) => p.status === 'Cancelled')
 
     const pendingFollowUps = followUps.filter((f) => f.status === 'Pending')
+    const completedFollowUpsList = followUps.filter((f) => f.status === 'Completed')
     const upcomingFollowUpsList = pendingFollowUps.filter((f) => f.due_date >= today)
     const overdueFollowUpsList = pendingFollowUps.filter((f) => f.due_date < today)
 
-    const monthlyProjectAssignments = MONTH_DEFS.map((m) => {
+    const monthlyProjectAssignments = monthDefs.map((m) => {
       const assigned = projects.filter((p) => ym(p.assigned_date) === m.key).length
       const completed = projects.filter((p) => {
         if (!COMPLETED_STATUSES.has(p.status)) return false
@@ -168,8 +259,9 @@ export function createReportsRouter({ getDb, requireAuth }) {
       return { month: m.label, monthKey: m.key, assigned, completed, delivered }
     })
 
-    let runningClients = clients.filter((c) => ym(c.date_added) < '2026-01').length
-    const clientGrowth = MONTH_DEFS.map((m) => {
+    const firstMonthKey = monthDefs[0]?.key || `${activeYear}-01`
+    let runningClients = clients.filter((c) => ym(c.date_added) < firstMonthKey).length
+    const clientGrowth = monthDefs.map((m) => {
       const added = clients.filter((c) => ym(c.date_added) === m.key).length
       runningClients += added
       return { month: m.label, monthKey: m.key, new_clients: added, total_clients: runningClients }
@@ -193,7 +285,6 @@ export function createReportsRouter({ getDb, requireAuth }) {
     }
     const clientWiseProjectDistribution = Array.from(clientProjMap.values())
       .sort((a, b) => b.total - a.total)
-      .slice(0, 6)
 
     const leadPipelineStages = ['New Lead', 'Contacted', 'Interested', 'Negotiation', 'Converted', 'Active Client']
     const leadConversionStats = leadPipelineStages.map((stage) => ({
@@ -205,7 +296,6 @@ export function createReportsRouter({ getDb, requireAuth }) {
     const upcomingDeadlines = projects
       .filter((p) => !COMPLETED_STATUSES.has(p.status) && p.status !== 'Cancelled' && p.deadline)
       .sort((a, b) => String(a.deadline).localeCompare(String(b.deadline)))
-      .slice(0, 5)
 
     const sortedEmails = [...emails].sort((a, b) =>
       String(b.sent_at || '').localeCompare(String(a.sent_at || ''))
@@ -216,7 +306,7 @@ export function createReportsRouter({ getDb, requireAuth }) {
     const matchedEmailsCount = emails.filter((e) => Boolean(e.is_matched || e.client_id)).length
     const unmatchedEmailsCount = emails.length - matchedEmailsCount
 
-    const monthlyEmailVolume = MONTH_DEFS.map((m) => {
+    const monthlyEmailVolume = monthDefs.map((m) => {
       const monthEmails = emails.filter((e) => ym(e.sent_at) === m.key)
       const incoming = monthEmails.filter((e) => e.direction !== 'outgoing').length
       const outgoing = monthEmails.filter((e) => e.direction === 'outgoing').length
@@ -234,7 +324,7 @@ export function createReportsRouter({ getDb, requireAuth }) {
       { name: 'Unmatched', value: unmatchedEmailsCount, color: '#e8b44d' },
     ].filter((item) => item.value > 0)
 
-    const recentEmails = sortedEmails.slice(0, 6).map((e) => ({
+    const recentEmails = sortedEmails.map((e) => ({
       id: e.id,
       conversation_id: e.conversation_id,
       subject: e.subject,
@@ -269,6 +359,8 @@ export function createReportsRouter({ getDb, requireAuth }) {
         email_attachments_count: emailAttachments.length,
         upcoming_follow_ups: upcomingFollowUpsList.length,
         overdue_follow_ups: overdueFollowUpsList.length,
+        pending_follow_ups: pendingFollowUps.length,
+        completed_follow_ups: completedFollowUpsList.length,
         lead_conversion_rate: leads.length ? Math.round((convertedLeadsCount / leads.length) * 100) : 0,
       },
       charts: {
@@ -282,48 +374,57 @@ export function createReportsRouter({ getDb, requireAuth }) {
       },
       lists: {
         upcoming_deadlines: upcomingDeadlines,
-        upcoming_follow_ups: upcomingFollowUpsList.slice(0, 6),
-        overdue_follow_ups: overdueFollowUpsList.slice(0, 6),
-        recent_communications: communications.slice(0, 6),
+        upcoming_follow_ups: upcomingFollowUpsList,
+        overdue_follow_ups: overdueFollowUpsList,
+        completed_follow_ups: completedFollowUpsList,
+        recent_communications: communications,
         recent_emails: recentEmails,
       },
     })
   }))
 
-  router.get('/reports/monthly', requireAuth, asyncHandler(async (req, res) => {
+  router.get('/reports/monthly', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const { clients, projects, communications, followUps } = await fetchCoreDatasets(db, req.user)
 
     const clientId = req.query.client_id || ''
     const employeeId = req.query.employee_id || ''
     const projectId = req.query.project_id || ''
-    const selectedMonthNum = req.query.month ? Number(req.query.month) : 6
+    const activeYear = req.query.year ? Number(req.query.year) : 2026
+    const startDate = dateOnly(req.query.start_date)
+    const endDate = dateOnly(req.query.end_date)
+    const monthParam = String(req.query.month || '').trim().toLowerCase()
+    const monthDefs = buildYearMonthDefs(activeYear)
 
     const filteredClients = clients.filter((c) => {
       if (clientId && c.id !== clientId) return false
       if (employeeId && c.assigned_employee_id !== employeeId) return false
+      if (!isWithinDateRange(c.date_added || c.created_at, startDate, endDate)) return false
       return true
     })
     const filteredProjects = projects.filter((p) => {
       if (clientId && p.client_id !== clientId) return false
       if (employeeId && p.assigned_employee_id !== employeeId) return false
       if (projectId && p.id !== projectId) return false
+      if (!isWithinDateRange(p.assigned_date || p.start_date || p.created_at, startDate, endDate)) return false
       return true
     })
     const filteredComms = communications.filter((cm) => {
       if (clientId && cm.client_id !== clientId) return false
       if (employeeId && cm.employee_id !== employeeId) return false
       if (projectId && cm.project_id !== projectId) return false
+      if (!isWithinDateRange(cm.occurred_at || cm.created_at, startDate, endDate)) return false
       return true
     })
     const filteredFollowUps = followUps.filter((fu) => {
       if (clientId && fu.client_id !== clientId) return false
       if (employeeId && fu.assigned_employee_id !== employeeId) return false
       if (projectId && fu.project_id !== projectId) return false
+      if (!isWithinDateRange(fu.due_date || fu.created_at, startDate, endDate)) return false
       return true
     })
 
-    const months = MONTH_DEFS.map((m) => {
+    const months = monthDefs.map((m) => {
       const endOfMonth = monthEnd(m.key)
       const monthClients = filteredClients.filter((c) => ym(c.date_added) === m.key)
       const monthComms = filteredComms.filter((cm) => ym(cm.occurred_at) === m.key)
@@ -366,13 +467,59 @@ export function createReportsRouter({ getDb, requireAuth }) {
       }
     })
 
-    const activeMonth = months.find((m) => m.month_index === selectedMonthNum) || months[5]
-    res.json({ months, selected: activeMonth })
+    const useAllRange = Boolean(startDate || endDate || monthParam === 'all')
+    let activeMonth
+    if (useAllRange) {
+      const completedAll = filteredProjects.filter((p) => COMPLETED_STATUSES.has(p.status)).length
+      const deliveredAll = filteredProjects.filter((p) => p.status === 'Delivered').length
+      const pendingAll = filteredProjects.filter((p) => !COMPLETED_STATUSES.has(p.status) && p.status !== 'Cancelled').length
+      activeMonth = {
+        month_index: 0,
+        month_key: startDate || endDate ? `${startDate || 'Start'}..${endDate || 'Present'}` : `${activeYear}-all`,
+        month_label: 'All',
+        month_name: startDate || endDate
+          ? `${startDate || 'All history'} to ${endDate || 'Present'}`
+          : `Full Year ${activeYear} (All Records)`,
+        stats: {
+          new_clients: filteredClients.length,
+          client_communications: filteredComms.length,
+          projects_assigned: filteredProjects.length,
+          projects_completed: completedAll,
+          projects_delivered: deliveredAll,
+          pending_projects: pendingAll,
+          follow_up_activities: filteredFollowUps.length,
+        },
+        records: {
+          clients: filteredClients,
+          communications: filteredComms,
+          projects: filteredProjects,
+          follow_ups: filteredFollowUps,
+        },
+      }
+    } else {
+      const selectedMonthNum = monthParam ? Number(monthParam) : (new Date().getMonth() + 1)
+      activeMonth = months.find((m) => m.month_index === selectedMonthNum) || months[months.length - 1]
+    }
+    res.json({ months, selected: activeMonth, year: activeYear })
   }))
 
-  router.get('/reports/clients', requireAuth, asyncHandler(async (req, res) => {
+  router.get('/reports/clients', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
-    const { clients, projects, communications, followUps } = await fetchCoreDatasets(db, req.user)
+    const startDate = dateOnly(req.query.start_date)
+    const endDate = dateOnly(req.query.end_date)
+    const raw = await fetchCoreDatasets(db, req.user)
+    const clients = (startDate || endDate)
+      ? raw.clients.filter((c) => isWithinDateRange(c.date_added || c.created_at, startDate, endDate))
+      : raw.clients
+    const projects = (startDate || endDate)
+      ? raw.projects.filter((p) => isWithinDateRange(p.assigned_date || p.start_date || p.created_at, startDate, endDate))
+      : raw.projects
+    const communications = (startDate || endDate)
+      ? raw.communications.filter((cm) => isWithinDateRange(cm.occurred_at || cm.created_at, startDate, endDate))
+      : raw.communications
+    const followUps = (startDate || endDate)
+      ? raw.followUps.filter((fu) => isWithinDateRange(fu.due_date || fu.created_at, startDate, endDate))
+      : raw.followUps
 
     const report = clients.map((c) => {
       const cProjects = projects.filter((p) => p.client_id === c.id)
@@ -402,7 +549,7 @@ export function createReportsRouter({ getDb, requireAuth }) {
     res.json({ report })
   }))
 
-  router.get('/reports/projects', requireAuth, asyncHandler(async (req, res) => {
+  router.get('/reports/projects', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const db = getDb(req.accessToken)
     const { projects } = await fetchCoreDatasets(db, req.user)
     const report = projects.map((p) => ({
@@ -427,15 +574,35 @@ export function createReportsRouter({ getDb, requireAuth }) {
     res.json({ report })
   }))
 
-  router.get('/reports/export', requireAuth, asyncHandler(async (req, res) => {
+  router.get('/reports/export', requireAuth, adminOnly, asyncHandler(async (req, res) => {
     const reportType = String(req.query.reportType || 'jan_jun_summary')
     const format = String(req.query.format || 'csv').toLowerCase()
     if (!['csv', 'xlsx', 'pdf'].includes(format)) {
       throw new HttpError(400, 'Export format must be csv, xlsx, or pdf')
     }
 
+    const startDate = dateOnly(req.query.start_date)
+    const endDate = dateOnly(req.query.end_date)
+    const exportYear = req.query.year ? Number(req.query.year) : 2026
+    const monthDefs = buildMonthDefsForRange({ year: exportYear, startDate, endDate })
+
     const db = getDb(req.accessToken)
-    const { clients, leads, projects, communications, followUps } = await fetchCoreDatasets(db, req.user)
+    const rawExport = await fetchCoreDatasets(db, req.user)
+    const clients = (startDate || endDate)
+      ? rawExport.clients.filter((c) => isWithinDateRange(c.date_added || c.created_at, startDate, endDate))
+      : rawExport.clients
+    const leads = (startDate || endDate)
+      ? rawExport.leads.filter((l) => isWithinDateRange(l.date_added || l.created_at, startDate, endDate))
+      : rawExport.leads
+    const projects = (startDate || endDate)
+      ? rawExport.projects.filter((p) => isWithinDateRange(p.assigned_date || p.start_date || p.created_at, startDate, endDate))
+      : rawExport.projects
+    const communications = (startDate || endDate)
+      ? rawExport.communications.filter((cm) => isWithinDateRange(cm.occurred_at || cm.created_at, startDate, endDate))
+      : rawExport.communications
+    const followUps = (startDate || endDate)
+      ? rawExport.followUps.filter((fu) => isWithinDateRange(fu.due_date || fu.created_at, startDate, endDate))
+      : rawExport.followUps
 
     let title = 'CRM Report'
     let subtitle = 'Company Inbox & CRM Portal · Canadian Client Records'
@@ -578,8 +745,13 @@ export function createReportsRouter({ getDb, requireAuth }) {
         project: f.project?.name || '—',
       }))
     } else if (reportType === 'monthly_activity' || reportType === 'jan_jun_summary') {
-      title = reportType === 'monthly_activity' ? 'Monthly Activity Report (Jan–Jun 2026)' : 'January–June 2026 Summary Report'
-      subtitle = 'Historical business metrics from January 1, 2026 to June 30, 2026'
+      const rangeTitle = startDate || endDate
+        ? `${startDate || 'Start'} to ${endDate || 'Present'}`
+        : `Jan–Dec ${exportYear}`
+      title = reportType === 'monthly_activity' ? `Monthly Activity Report (${rangeTitle})` : `Summary Report (${rangeTitle})`
+      subtitle = startDate || endDate
+        ? `Business metrics for custom date range ${rangeTitle}`
+        : `Full-year business metrics for ${exportYear}`
       columns = [
         { header: 'Month', key: 'month', width: 18 },
         { header: 'New Clients', key: 'new_clients', width: 14 },
@@ -590,7 +762,7 @@ export function createReportsRouter({ getDb, requireAuth }) {
         { header: 'Pending', key: 'pending', width: 12 },
         { header: 'Follow-ups', key: 'follow_ups', width: 13 },
       ]
-      rows = MONTH_DEFS.map((m) => {
+      rows = monthDefs.map((m) => {
         const end = monthEnd(m.key)
         return {
           month: m.name,
